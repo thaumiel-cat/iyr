@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -217,13 +217,54 @@ pub fn write_image(
     Ok(())
 }
 
-fn encode(img: &Rgb16Image, opts: &ExportOptions, file: File) -> Result<()> {
+/// Number of bytes `img` encodes to with `opts`, at its current size (no
+/// resizing, no EXIF). Used to estimate export sizes.
+pub fn encoded_len(img: &Rgb16Image, opts: &ExportOptions) -> Result<u64> {
+    /// Discards bytes, keeping the length the file would have had.
+    /// TIFF seeks back to patch offsets, so track the position too.
+    #[derive(Default)]
+    struct Counter {
+        pos: u64,
+        len: u64,
+    }
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.pos += buf.len() as u64;
+            self.len = self.len.max(self.pos);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Seek for Counter {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let base = match to {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::End(d) => self.len as i128 + d as i128,
+                SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            };
+            self.pos = u64::try_from(base).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start")
+            })?;
+            Ok(self.pos)
+        }
+    }
+    if img.width() == 0 || img.height() == 0 {
+        bail!("cannot encode an empty image");
+    }
+    let mut c = Counter::default();
+    encode(img, &opts.normalized(), &mut c)?;
+    Ok(c.len)
+}
+
+fn encode(img: &Rgb16Image, opts: &ExportOptions, sink: impl Write + Seek) -> Result<()> {
     let (w, h) = img.dimensions();
     let sixteen = opts.sixteen_bit && opts.format.supports_16bit();
     let rgb8 = || DynamicImage::ImageRgb16(img.clone()).into_rgb8();
     // image's encoders take 16-bit samples as native-endian bytes.
     let rgb16 = || -> Vec<u8> { img.as_raw().iter().flat_map(|v| v.to_ne_bytes()).collect() };
-    let mut out = BufWriter::new(file);
+    let mut out = BufWriter::new(sink);
 
     match (opts.format, sixteen) {
         (Format::Jpg, _) => {

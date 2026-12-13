@@ -62,6 +62,18 @@ pub enum Msg {
         total: usize,
         message: String,
     },
+    SizeProgress {
+        generation: u64,
+        message: String,
+    },
+    SizeEstimate {
+        generation: u64,
+        result: super::estimator::SizeResult,
+    },
+    SizeError {
+        generation: u64,
+        error: String,
+    },
 }
 
 pub fn color_image(img: &image::DynamicImage) -> ColorImage {
@@ -71,7 +83,7 @@ pub fn color_image(img: &image::DynamicImage) -> ColorImage {
 
 /// Run `f`, turning a panic into an error message so that a bug in one job
 /// (or in a library it calls) cannot take down a worker thread.
-fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+pub(super) fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
         let msg = p
             .downcast_ref::<&str>()

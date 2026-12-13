@@ -66,7 +66,8 @@ You can also drag a file or folder onto the window.
 
 | Key | Action |
 | --- | --- |
-| ← / → (or Space) | previous / next image |
+| ← / → or ↑ / ↓ (or Space) | previous / next image |
+| Delete | remove the image from the film strip (the file is kept) |
 | F, double-click | fit to window |
 | 1, double-click | zoom 1:1 (of the preview) |
 | scroll / drag | zoom / pan |
@@ -75,7 +76,9 @@ You can also drag a file or folder onto the window.
 | Ctrl+E | export |
 | Ctrl+S | save edits now (they also autosave) |
 
-Double-click any slider to reset it. **Copy / Paste settings** applies one image's look to another (crop excluded). From the export window you can export the current image or every image in the folder, each with its own saved edits.
+Double-click any slider to reset it. **Copy / Paste settings** applies one image's look to another (crop excluded). Remove images you don't want from the film strip with its ✕ button, by right-clicking, or with Delete; **Restore** brings them back. Nothing is deleted from disk.
+
+From the export window you can export the current image or every image on the film strip, each with its own saved edits. The window shows an estimated size per image and in total. A few images are rendered small and encoded with your settings, then corrected against one image developed at full size. Type a **Target** size (in total or per image) and press **Fit** to get the highest quality that fits. If lowering quality isn't enough, the images are made smaller.
 
 The on-screen preview comes from LibRaw's fast half-size decode, downscaled to 2560 px. Exports always run the full-resolution pipeline with the chosen demosaic algorithm.
 

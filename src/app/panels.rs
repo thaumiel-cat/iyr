@@ -544,6 +544,9 @@ pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
                         ui.end_row();
                     });
             });
+            ui.separator();
+            size_estimate(app, ui);
+            ui.separator();
             ui.add_enabled_ui(!running, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Folder");
@@ -596,4 +599,103 @@ pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
         app.start_export(ctx);
     }
     app.export.open = open;
+    if open {
+        app.update_size_estimate(ctx);
+    } else {
+        app.cancel_size_estimate();
+    }
+}
+
+/// Estimated output size, and a target size to fit the options to.
+fn size_estimate(app: &mut IyrApp, ui: &mut egui::Ui) {
+    use crate::estimate::human_bytes;
+    let n = if app.export.whole_strip {
+        app.files.len()
+    } else {
+        1
+    };
+    let s = &app.export.size;
+    ui.horizontal(|ui| {
+        ui.label("Estimated size");
+        match &s.result {
+            Some(r) => {
+                let e = r.estimate;
+                let text = if e.count > 1 {
+                    format!(
+                        "≈ {} each · ≈ {} for {} images",
+                        human_bytes(e.per_image()),
+                        human_bytes(e.total),
+                        e.count
+                    )
+                } else {
+                    format!("≈ {}", human_bytes(e.total))
+                };
+                let label = ui.label(RichText::new(text).strong());
+                let mut how = format!(
+                    "Rendered {} of {} images small and encoded them with these settings",
+                    e.sampled, e.count
+                );
+                if e.calibrated {
+                    how.push_str(", corrected against one image developed at full size.");
+                } else {
+                    how.push_str(". Not yet checked at full size, so a rough guess.");
+                }
+                label.on_hover_text(how);
+            }
+            None if s.error.is_none() => {
+                ui.weak("…");
+            }
+            None => {}
+        }
+        if s.busy {
+            ui.spinner();
+            ui.weak(&s.progress);
+        }
+    });
+    if let Some(r) = &s.result
+        && r.unreadable > 0
+    {
+        ui.weak(format!(
+            "{} images could not be read and are not counted.",
+            r.unreadable
+        ));
+    }
+    if let Some(e) = &s.error {
+        ui.colored_label(Color32::from_rgb(255, 120, 100), e);
+    }
+
+    let running = app.export.running;
+    let fitting = app.export.size.fitting;
+    let mut fit = false;
+    ui.add_enabled_ui(!running, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Target");
+            let t = app.size_target();
+            ui.add(
+                egui::DragValue::new(&mut t.megabytes)
+                    .range(0.05..=1_000_000.0)
+                    .speed(0.5)
+                    .max_decimals(2)
+                    .suffix(" MB"),
+            );
+            if n > 1 {
+                ui.radio_value(&mut t.per_image, false, "in total");
+                ui.radio_value(&mut t.per_image, true, "per image");
+            }
+            fit = ui
+                .add_enabled(!fitting, egui::Button::new("Fit"))
+                .on_hover_text(
+                    "Pick the highest quality that stays under the target; \
+                     if that isn't enough, make the images smaller.\n\
+                     The format is kept and the size limit is never raised.",
+                )
+                .clicked();
+        });
+    });
+    if fit {
+        app.fit_to_target();
+    }
+    if let Some(note) = &app.export.size.fit_note {
+        ui.add(egui::Label::new(RichText::new(note).weak()).wrap());
+    }
 }

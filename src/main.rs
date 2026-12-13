@@ -1,5 +1,6 @@
 mod app;
 mod cli;
+mod estimate;
 mod export;
 mod libraw;
 mod metadata;
