@@ -1,0 +1,599 @@
+//! Top bar, status bar, the right-hand edit panel and the export window.
+
+use std::ops::RangeInclusive;
+
+use egui::{Color32, RichText, Sense, Slider, Vec2};
+
+use super::IyrApp;
+use crate::export::Format;
+use crate::params::{
+    Demosaic, DevelopParams, EditParams, Geometry, Highlights, ToneParams, WhiteBalance,
+};
+use crate::pipeline::{PLAIN_EXTENSIONS, RAW_EXTENSIONS};
+
+pub fn top_bar(app: &mut IyrApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    egui::Panel::top("top").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let open_file = ui
+                .button("📂 Open…")
+                .on_hover_text("Open an image (Ctrl+O)")
+                .clicked()
+                || ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
+            if open_file {
+                let exts: Vec<&str> = RAW_EXTENSIONS
+                    .iter()
+                    .chain(PLAIN_EXTENSIONS)
+                    .copied()
+                    .collect();
+                let mut dlg = rfd::FileDialog::new().add_filter("Images", &exts);
+                if let Some(f) = &app.folder {
+                    dlg = dlg.set_directory(f);
+                }
+                if let Some(p) = dlg.pick_file() {
+                    app.open_path(&ctx, &p);
+                }
+            }
+            if ui.button("🗁 Folder…").clicked() {
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(f) = &app.folder {
+                    dlg = dlg.set_directory(f);
+                }
+                if let Some(p) = dlg.pick_folder() {
+                    app.open_path(&ctx, &p);
+                }
+            }
+            ui.separator();
+            let has = !app.files.is_empty();
+            if ui
+                .add_enabled(has, egui::Button::new("◀"))
+                .on_hover_text("Previous (Left arrow)")
+                .clicked()
+            {
+                app.step(&ctx, -1);
+            }
+            if ui
+                .add_enabled(has, egui::Button::new("▶"))
+                .on_hover_text("Next (Right arrow)")
+                .clicked()
+            {
+                app.step(&ctx, 1);
+            }
+            if let (Some(i), Some(p)) = (app.current, app.current_path()) {
+                ui.label(RichText::new(crate::metadata::file_name(p)).strong());
+                ui.weak(format!("{}/{}", i + 1, app.files.len()));
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can = app.current.is_some();
+                if ui
+                    .add_enabled(can, egui::Button::new("💾 Export…"))
+                    .on_hover_text("Ctrl+E")
+                    .clicked()
+                {
+                    app.export.open = true;
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(app.show_original, "Original")
+                    .on_hover_text("Compare with unedited (hold \\)")
+                    .clicked()
+                {
+                    app.show_original = !app.show_original;
+                }
+                if ui
+                    .selectable_label(app.view.zoom == Some(1.0), "1:1")
+                    .clicked()
+                {
+                    app.view.zoom = Some(1.0);
+                }
+                if ui
+                    .selectable_label(app.view.zoom.is_none(), "Fit")
+                    .clicked()
+                {
+                    app.view = super::ViewState {
+                        zoom: None,
+                        pan: Vec2::ZERO,
+                    };
+                }
+            });
+        });
+    });
+}
+
+pub fn status_bar(app: &mut IyrApp, ui: &mut egui::Ui) {
+    egui::Panel::bottom("status").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if app.loading || app.export.running {
+                ui.spinner();
+            }
+            if app.export.running {
+                let (d, t) = app.export.progress;
+                ui.label(format!("{} ({}/{})", app.export.message, d, t));
+            } else {
+                ui.weak(&app.status);
+            }
+            if let Some(m) = &app.meta {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut parts = vec![m.camera()];
+                    if m.iso > 0.0 {
+                        parts.push(format!("ISO {:.0}", m.iso));
+                    }
+                    if m.shutter > 0.0 {
+                        parts.push(m.shutter_text());
+                    }
+                    if m.aperture > 0.0 {
+                        parts.push(format!("f/{:.1}", m.aperture));
+                    }
+                    if m.focal_length > 0.0 {
+                        parts.push(format!("{:.0} mm", m.focal_length));
+                    }
+                    parts.retain(|p| !p.is_empty());
+                    ui.weak(parts.join("  ·  "));
+                });
+            }
+        });
+    });
+}
+
+/// A slider that resets to `default` on double-click.
+fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: RangeInclusive<f32>, default: f32) {
+    let r = ui
+        .add(
+            Slider::new(v, range)
+                .text(label)
+                .step_by(0.01)
+                .fixed_decimals(2),
+        )
+        .on_hover_text("Double-click to reset");
+    if r.double_clicked() {
+        *v = default;
+    }
+}
+
+fn combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    v: &mut T,
+    all: &[T],
+    name: fn(T) -> &'static str,
+) {
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(name(*v))
+            .show_ui(ui, |ui| {
+                for &o in all {
+                    ui.selectable_value(v, o, name(o));
+                }
+            });
+        ui.label(label);
+    });
+}
+
+fn section(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: bool,
+    reset: impl FnOnce(),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(title);
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open)
+        .show_header(ui, |ui| {
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("↺")
+                    .on_hover_text("Reset this section")
+                    .clicked()
+                {
+                    reset();
+                }
+            });
+        })
+        .body(body);
+}
+
+pub fn side_panel(app: &mut IyrApp, ui: &mut egui::Ui) {
+    egui::Panel::right("edit")
+        .resizable(true)
+        .default_size(340.0)
+        .size_range(280.0..=520.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    histogram(app, ui);
+                    ui.add_space(4.0);
+                    if app.current.is_none() {
+                        ui.weak("No image selected.");
+                        return;
+                    }
+                    info(app, ui);
+                    ui.separator();
+                    edit_controls(app, ui);
+                });
+        });
+}
+
+fn histogram(app: &IyrApp, ui: &mut egui::Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 110.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_gray(18));
+    let Some(h) = &app.histogram else { return };
+    // Ignore the clipped end bins when scaling so they don't flatten everything.
+    let max = h.bins[..3]
+        .iter()
+        .flat_map(|c| c[1..255].iter())
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let colors = [
+        Color32::from_rgba_unmultiplied(255, 60, 60, 90),
+        Color32::from_rgba_unmultiplied(60, 220, 60, 90),
+        Color32::from_rgba_unmultiplied(70, 110, 255, 110),
+    ];
+    let bw = rect.width() / 256.0;
+    for (c, color) in colors.iter().enumerate() {
+        for (i, &n) in h.bins[c].iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            let v = (n as f32 / max).sqrt().min(1.0) * (rect.height() - 4.0);
+            let x = rect.min.x + i as f32 * bw;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x, rect.max.y - v),
+                    egui::pos2(x + bw.max(1.0), rect.max.y),
+                ),
+                0.0,
+                *color,
+            );
+        }
+    }
+    // Clipping warnings.
+    let total: u32 = h.bins[3].iter().sum();
+    let clip_hi =
+        h.bins[..3].iter().map(|c| c[255]).max().unwrap_or(0) as f32 / total.max(1) as f32;
+    let clip_lo = h.bins[3][0] as f32 / total.max(1) as f32;
+    if clip_hi > 0.002 {
+        painter.circle_filled(
+            rect.right_top() + Vec2::new(-8.0, 8.0),
+            4.0,
+            Color32::from_rgb(255, 80, 80),
+        );
+    }
+    if clip_lo > 0.002 {
+        painter.circle_filled(
+            rect.left_top() + Vec2::new(8.0, 8.0),
+            4.0,
+            Color32::from_rgb(90, 140, 255),
+        );
+    }
+}
+
+fn info(app: &IyrApp, ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new(RichText::new("Information").strong())
+        .default_open(true)
+        .show(ui, |ui| match &app.meta {
+            None => {
+                ui.weak("Reading…");
+            }
+            Some(m) => {
+                egui::Grid::new("info")
+                    .num_columns(2)
+                    .spacing([10.0, 3.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in m.rows() {
+                            ui.label(RichText::new(k).color(Color32::GRAY));
+                            ui.add(egui::Label::new(v).wrap());
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+}
+
+fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
+    let is_raw = app.current_path().is_some_and(crate::pipeline::is_raw);
+    let auto_ev = app.auto_ev;
+    let e = &mut app.edit;
+
+    if is_raw {
+        let mut reset = false;
+        section(
+            ui,
+            "Raw development",
+            true,
+            || reset = true,
+            |ui| {
+                let d = &mut e.develop;
+                combo(
+                    ui,
+                    "wb",
+                    "White balance",
+                    &mut d.white_balance,
+                    &WhiteBalance::ALL,
+                    WhiteBalance::label,
+                );
+                combo(
+                    ui,
+                    "demosaic",
+                    "Demosaic",
+                    &mut d.demosaic,
+                    &Demosaic::ALL,
+                    Demosaic::label,
+                );
+                combo(
+                    ui,
+                    "hl",
+                    "Highlights",
+                    &mut d.highlights,
+                    &Highlights::ALL,
+                    Highlights::label,
+                );
+                const NR: [(f32, &str); 5] = [
+                    (0.0, "Off"),
+                    (100.0, "Low"),
+                    (300.0, "Medium"),
+                    (600.0, "High"),
+                    (1000.0, "Very high"),
+                ];
+                let current = NR
+                    .iter()
+                    .find(|(v, _)| *v == d.denoise)
+                    .map_or("Custom", |(_, n)| n);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("nr")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (v, n) in NR {
+                                ui.selectable_value(&mut d.denoise, v, n);
+                            }
+                        });
+                    ui.label("Noise reduction");
+                });
+                ui.weak("Demosaic applies to export; the preview uses fast half-size decoding.");
+            },
+        );
+        if reset {
+            e.develop = DevelopParams::default();
+        }
+    }
+
+    let mut reset = false;
+    section(
+        ui,
+        "Exposure & tone",
+        true,
+        || reset = true,
+        |ui| {
+            let t = &mut e.tone;
+            ui.horizontal(|ui| {
+                slider(ui, "Exposure", &mut t.exposure, -5.0..=5.0, 0.0);
+                if let Some(ev) = auto_ev
+                    && ui
+                        .small_button("Auto")
+                        .on_hover_text(format!("Set exposure to {ev:+.2} EV"))
+                        .clicked()
+                {
+                    t.exposure = (ev * 100.0).round() / 100.0;
+                }
+            });
+            slider(ui, "Contrast", &mut t.contrast, -1.0..=1.0, 0.0);
+            slider(ui, "Highlights", &mut t.highlights, -1.0..=1.0, 0.0);
+            slider(ui, "Shadows", &mut t.shadows, -1.0..=1.0, 0.0);
+            slider(ui, "Blacks", &mut t.blacks, -1.0..=1.0, 0.0);
+        },
+    );
+    if reset {
+        let t = &mut e.tone;
+        (t.exposure, t.contrast, t.highlights, t.shadows, t.blacks) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    let mut reset = false;
+    section(
+        ui,
+        "Color",
+        true,
+        || reset = true,
+        |ui| {
+            let t = &mut e.tone;
+            slider(ui, "Temperature", &mut t.temperature, -1.0..=1.0, 0.0);
+            slider(ui, "Tint", &mut t.tint, -1.0..=1.0, 0.0);
+            slider(ui, "Saturation", &mut t.saturation, -1.0..=1.0, 0.0);
+            slider(ui, "Vibrance", &mut t.vibrance, -1.0..=1.0, 0.0);
+        },
+    );
+    if reset {
+        let d = ToneParams::default();
+        let t = &mut e.tone;
+        (t.temperature, t.tint, t.saturation, t.vibrance) =
+            (d.temperature, d.tint, d.saturation, d.vibrance);
+    }
+
+    let mut reset = false;
+    section(
+        ui,
+        "Crop & rotate",
+        false,
+        || reset = true,
+        |ui| {
+            let g = &mut e.geometry;
+            ui.horizontal(|ui| {
+                if ui.button("⟲ 90°").clicked() {
+                    g.rotate = (g.rotate + 3) % 4;
+                }
+                if ui.button("⟳ 90°").clicked() {
+                    g.rotate = (g.rotate + 1) % 4;
+                }
+                ui.checkbox(&mut g.flip_horizontal, "Mirror");
+            });
+            for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
+                let r = ui.add(
+                    Slider::new(&mut g.crop[i], 0.0..=crate::params::MAX_CROP)
+                        .text(*name)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                );
+                if r.double_clicked() {
+                    g.crop[i] = 0.0;
+                }
+            }
+        },
+    );
+    if reset {
+        e.geometry = Geometry::default();
+    }
+
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Reset all").clicked() {
+            app.edit = EditParams::default();
+        }
+        if ui.button("Copy settings").clicked() {
+            app.clipboard = Some(app.edit);
+            app.status = "Settings copied".into();
+        }
+        if let Some(c) = app.clipboard
+            && ui
+                .button("Paste settings")
+                .on_hover_text("Paste everything except crop")
+                .clicked()
+        {
+            app.edit = EditParams {
+                geometry: app.edit.geometry,
+                ..c
+            };
+        }
+    });
+}
+
+pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
+    if !app.export.open {
+        return;
+    }
+    let mut open = true;
+    let mut go = false;
+    let export_dir = app.export_dir();
+    egui::Window::new("Export")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            let running = app.export.running;
+            ui.add_enabled_ui(!running, |ui| {
+                let o = app.export_options();
+                egui::Grid::new("export")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Format");
+                        egui::ComboBox::from_id_salt("fmt")
+                            .selected_text(o.format.label())
+                            .show_ui(ui, |ui| {
+                                for f in Format::ALL {
+                                    ui.selectable_value(&mut o.format, f, f.label());
+                                }
+                            });
+                        ui.end_row();
+
+                        if o.format.has_quality() {
+                            ui.label("Quality");
+                            ui.add(Slider::new(&mut o.quality, 1..=100));
+                            ui.end_row();
+                        }
+                        if o.format == Format::Avif {
+                            ui.label("Speed");
+                            ui.add(Slider::new(&mut o.avif_speed, 1..=10))
+                                .on_hover_text("Lower is slower but smaller");
+                            ui.end_row();
+                        }
+                        if o.format.supports_16bit() {
+                            ui.label("Bit depth");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut o.sixteen_bit, false, "8-bit");
+                                ui.radio_value(&mut o.sixteen_bit, true, "16-bit");
+                            });
+                            ui.end_row();
+                        }
+
+                        ui.label("Size");
+                        ui.horizontal(|ui| {
+                            let mut limit = o.max_size.is_some();
+                            ui.checkbox(&mut limit, "Limit long edge to");
+                            let mut v = o.max_size.unwrap_or(2048);
+                            ui.add_enabled(
+                                limit,
+                                egui::DragValue::new(&mut v).range(64..=20000).suffix(" px"),
+                            );
+                            o.max_size = limit.then_some(v);
+                        });
+                        ui.end_row();
+
+                        ui.label("Metadata");
+                        ui.add_enabled(
+                            o.format.supports_exif(),
+                            egui::Checkbox::new(&mut o.write_exif, "Copy camera EXIF"),
+                        );
+                        ui.end_row();
+                    });
+            });
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Folder");
+                    let shown = export_dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(shown).monospace()).truncate());
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Choose…").clicked() {
+                        let mut dlg = rfd::FileDialog::new();
+                        if let Some(d) = export_dir
+                            .as_ref()
+                            .filter(|d| d.exists())
+                            .or(app.folder.as_ref())
+                        {
+                            dlg = dlg.set_directory(d);
+                        }
+                        if let Some(d) = dlg.pick_folder() {
+                            app.set_export_dir(d);
+                        }
+                    }
+                    ui.checkbox(&mut app.export.overwrite, "Overwrite existing");
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut app.export.all_in_folder, false, "This image");
+                    ui.radio_value(
+                        &mut app.export.all_in_folder,
+                        true,
+                        format!("All {} in folder", app.files.len()),
+                    );
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if running {
+                    ui.spinner();
+                    let (d, t) = app.export.progress;
+                    ui.add(egui::ProgressBar::new(d as f32 / t.max(1) as f32).desired_width(200.0));
+                } else if ui.button(RichText::new("Export").strong()).clicked() {
+                    go = true;
+                }
+            });
+            if !app.export.message.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&app.export.message).weak()).wrap());
+            }
+        });
+    if go {
+        app.start_export(ctx);
+    }
+    app.export.open = open;
+}

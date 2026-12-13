@@ -1,0 +1,99 @@
+# iyr
+
+A lightweight raw photo viewer, editor and transcoder: a small darktable-style tool written in Rust with [egui](https://github.com/emilk/egui) and [LibRaw](https://www.libraw.org/).
+
+- **View** camera raws (CR2/CR3, NEF, ARW, RAF, ORF, RW2, DNG and the rest of LibRaw's list) and ordinary JPEG/PNG/TIFF/WebP files.
+- **Inspect** camera, lens, exposure, date, sensor size, as-shot white balance and an RGB histogram with clipping warnings.
+- **Edit**: white balance mode, demosaic algorithm, highlight recovery, noise reduction, exposure (with Auto), contrast, highlights, shadows, blacks, temperature, tint, saturation, vibrance, rotate, mirror and crop.
+- **Export** to JPEG, PNG (8/16-bit), TIFF (8/16-bit), WebP (lossless) and AVIF, with optional resizing and camera EXIF copied over.
+- **Batch convert** from the command line.
+
+Edits are non-destructive. They are saved next to the image as `<file>.iyr.json`, and the CLI applies them too.
+
+## Building
+
+You need the Rust toolchain and the LibRaw development files:
+
+```bash
+sudo dnf install LibRaw-devel        # Fedora
+sudo apt install libraw-dev          # Debian / Ubuntu
+sudo pacman -S libraw                # Arch
+brew install libraw                  # macOS
+```
+
+Bindings are generated at build time with bindgen, which needs libclang. The build finds clang's builtin headers on its own even when the `clang` binary isn't installed.
+
+```bash
+cargo build --release
+```
+
+## Installing
+
+```bash
+make install
+```
+
+This builds a release binary and installs it for your user:
+
+- `~/.local/bin/iyr`: the program (make sure `~/.local/bin` is on your `PATH`)
+- `~/.local/share/applications/iyr.desktop`: an app-launcher entry, which also adds iyr to "Open with" for raw files
+
+`make uninstall` removes both. Set `PREFIX` for another location, for example `sudo make install PREFIX=/usr/local` for a system-wide install. `DESTDIR` is supported for packaging. You can also run `cargo install --path . --root ~/.local`, which installs just the binary.
+
+## Development
+
+```bash
+make check      # rustfmt, clippy (warnings are errors) and tests
+```
+
+Tests that need a real raw file are skipped unless you point them at one:
+
+```bash
+IYR_TEST_RAW=/path/to/landscape.ARW IYR_TEST_RAW_PORTRAIT=/path/to/portrait.ARW cargo test
+```
+
+CI (`.github/workflows/ci.yml`) runs formatting, clippy, tests, a release build and the install target on Ubuntu 24.04. It also uploads the Linux binary as a build artifact.
+
+## Viewer
+
+```bash
+iyr                      # reopen the last folder
+iyr ~/Pictures/shoot     # open a folder
+iyr photo.ARW            # open a file (and its folder)
+```
+
+You can also drag a file or folder onto the window.
+
+| Key | Action |
+| --- | --- |
+| ← / → (or Space) | previous / next image |
+| F, double-click | fit to window |
+| 1, double-click | zoom 1:1 (of the preview) |
+| scroll / drag | zoom / pan |
+| hold `\` | show the original |
+| Ctrl+O | open file |
+| Ctrl+E | export |
+| Ctrl+S | save edits now (they also autosave) |
+
+Double-click any slider to reset it. **Copy / Paste settings** applies one image's look to another (crop excluded). From the export window you can export the current image or every image in the folder, each with its own saved edits.
+
+The on-screen preview comes from LibRaw's fast half-size decode, downscaled to 2560 px. Exports always run the full-resolution pipeline with the chosen demosaic algorithm.
+
+## Command line
+
+```bash
+iyr info photo.ARW               # metadata table
+iyr info --json *.NEF            # machine-readable
+
+iyr convert ~/shoot -t jpg -q 85 --max-size 2048 -o ~/shoot/web
+iyr convert a.CR3 b.CR3 -t png,tiff --bits 16
+iyr convert raw/ -t avif --avif-speed 4 -o out/
+```
+
+`convert` options: `-t/--to` (jpg, png, tiff, webp, avif; comma-separated or repeated), `-o/--out`, `-q/--quality`, `--max-size`, `--bits 8|16`, `--avif-speed`, `--no-sidecar`, `--no-exif`, `--overwrite`, `-j/--jobs`.
+
+## How it works
+
+1. **Develop** (`src/libraw`): LibRaw demosaics into linear 16-bit RGB with sRGB primaries. White balance, demosaic, highlight mode and denoise are applied here. Results are cached, so tone sliders don't re-decode.
+2. **Edit** (`src/pipeline.rs`): rotate, mirror and crop, then tone and colour in linear light. Raws get a +0.7 EV baseline (darktable does the same), and the result is encoded to sRGB.
+3. **Export** (`src/export.rs`): the image is encoded with the `image` crate, and EXIF is written with `little_exif`.
