@@ -75,7 +75,8 @@ pub struct ViewState {
 
 pub struct ExportState {
     pub open: bool,
-    pub all_in_folder: bool,
+    /// Export every image on the film strip rather than just the current one.
+    pub whole_strip: bool,
     pub overwrite: bool,
     pub running: bool,
     pub progress: (usize, usize),
@@ -94,7 +95,10 @@ pub struct IyrApp {
     config: Config,
 
     pub folder: Option<PathBuf>,
+    /// The film strip: the folder's images minus any the user removed.
     pub files: Vec<PathBuf>,
+    /// Every image in the folder, in order, so removals can be undone.
+    all_files: Vec<PathBuf>,
     pub current: Option<usize>,
     pub thumbs: HashMap<PathBuf, Option<TextureHandle>>,
     /// Selection the filmstrip last scrolled into view.
@@ -144,6 +148,7 @@ impl IyrApp {
             config,
             folder: None,
             files: Vec::new(),
+            all_files: Vec::new(),
             current: None,
             thumbs: HashMap::new(),
             filmstrip_scrolled_to: None,
@@ -166,7 +171,7 @@ impl IyrApp {
             },
             export: ExportState {
                 open: false,
-                all_in_folder: false,
+                whole_strip: false,
                 overwrite: false,
                 running: false,
                 progress: (0, 0),
@@ -217,6 +222,7 @@ impl IyrApp {
                 Some(i) => self.select(ctx, i),
                 None => {
                     self.files.push(path.clone());
+                    self.all_files.push(path.clone());
                     self.select(ctx, self.files.len() - 1);
                 }
             }
@@ -231,6 +237,7 @@ impl IyrApp {
         match pipeline::list_images(dir) {
             Ok(files) => {
                 self.folder = Some(dir.to_path_buf());
+                self.all_files = files.clone();
                 self.files = files;
                 self.current = None;
                 self.filmstrip_scrolled_to = None;
@@ -295,6 +302,63 @@ impl IyrApp {
         self.select(ctx, i as usize);
     }
 
+    /// Number of folder images currently taken off the film strip.
+    pub fn removed_count(&self) -> usize {
+        self.all_files.len() - self.files.len()
+    }
+
+    /// Take an image off the film strip (the file on disk is untouched).
+    pub fn remove_from_strip(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.files.len() {
+            return;
+        }
+        let removed = self.files.remove(index);
+        self.status = format!(
+            "Removed {} from the film strip",
+            crate::metadata::file_name(&removed)
+        );
+        match self.current {
+            Some(c) if c == index => {
+                // The selected image went away: show its neighbour instead.
+                self.flush_sidecar_for(&removed);
+                self.current = None;
+                self.filmstrip_scrolled_to = None;
+                if self.files.is_empty() {
+                    self.clear_view();
+                } else {
+                    self.select(ctx, index.min(self.files.len() - 1));
+                }
+            }
+            Some(c) if c > index => {
+                self.current = Some(c - 1);
+                self.filmstrip_scrolled_to = self.current;
+            }
+            _ => {}
+        }
+    }
+
+    /// Put every removed image back on the film strip, in folder order.
+    pub fn restore_strip(&mut self) {
+        let current = self.current_path().map(Path::to_path_buf);
+        self.files = self.all_files.clone();
+        self.current = current.and_then(|p| self.files.iter().position(|f| *f == p));
+        self.filmstrip_scrolled_to = None;
+        self.status = format!("{} images on the film strip", self.files.len());
+    }
+
+    fn clear_view(&mut self) {
+        self.edit = EditParams::default();
+        self.saved_edit = self.edit;
+        self.corrupt_sidecar = false;
+        self.meta = None;
+        self.histogram = None;
+        self.auto_ev = None;
+        self.error = None;
+        self.texture = None;
+        self.loading = false;
+        self.export.open = false;
+    }
+
     pub fn request_render(&mut self) {
         let Some(path) = self.current_path().map(Path::to_path_buf) else {
             return;
@@ -310,24 +374,29 @@ impl IyrApp {
     }
 
     fn flush_sidecar(&mut self) {
+        if let Some(p) = self.current_path().map(Path::to_path_buf) {
+            self.flush_sidecar_for(&p);
+        }
+    }
+
+    /// Save the in-memory edits, which belong to `p`, if they changed.
+    fn flush_sidecar_for(&mut self, p: &Path) {
         if self.edit != self.saved_edit {
-            if let Some(p) = self.current_path().map(Path::to_path_buf) {
-                if self.corrupt_sidecar {
-                    let side = crate::params::sidecar_path(&p);
-                    let mut backup = side.clone().into_os_string();
-                    backup.push(".corrupt");
-                    if let Err(e) = std::fs::rename(&side, &backup) {
-                        self.status = format!(
-                            "Not saving edits: could not back up {}: {e}",
-                            side.display()
-                        );
-                        return;
-                    }
-                    self.corrupt_sidecar = false;
+            if self.corrupt_sidecar {
+                let side = crate::params::sidecar_path(p);
+                let mut backup = side.clone().into_os_string();
+                backup.push(".corrupt");
+                if let Err(e) = std::fs::rename(&side, &backup) {
+                    self.status = format!(
+                        "Not saving edits: could not back up {}: {e}",
+                        side.display()
+                    );
+                    return;
                 }
-                if let Err(e) = self.edit.save_sidecar(&p) {
-                    self.status = format!("Could not save edits: {e:#}");
-                }
+                self.corrupt_sidecar = false;
+            }
+            if let Err(e) = self.edit.save_sidecar(p) {
+                self.status = format!("Could not save edits: {e:#}");
             }
             self.saved_edit = self.edit;
         }
@@ -342,7 +411,7 @@ impl IyrApp {
             self.export.message = format!("Cannot create {}: {e}", out_dir.display());
             return;
         }
-        let items: Vec<(PathBuf, EditParams)> = if self.export.all_in_folder {
+        let items: Vec<(PathBuf, EditParams)> = if self.export.whole_strip {
             self.files
                 .iter()
                 .map(|f| (f.clone(), EditParams::load_sidecar(f).unwrap_or_default()))
@@ -453,13 +522,34 @@ impl IyrApp {
         if let Some(p) = dropped.first() {
             self.open_path(ctx, p);
         }
-        if ctx.egui_wants_keyboard_input() {
+        // Only a text field keeps the keyboard to itself. A clicked button or
+        // slider also holds focus, but must not swallow the shortcuts.
+        if ctx.text_edit_focused() {
             return;
         }
-        let (left, right, fit, one, export, orig, save) = ctx.input(|i| {
+        let none = egui::Modifiers::NONE;
+        // Consume the arrows before the panels run, so a focused slider or
+        // combo box doesn't also react to them.
+        let (left, right, remove) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Space),
+                i.consume_key(none, Key::ArrowLeft) | i.consume_key(none, Key::ArrowUp),
+                i.consume_key(none, Key::ArrowRight)
+                    | i.consume_key(none, Key::ArrowDown)
+                    | i.key_pressed(Key::Space),
+                i.consume_key(none, Key::Delete),
+            )
+        });
+        if left || right {
+            // Arrow keys also move egui's focus between widgets while one has
+            // focus; drop it so the next press browses again.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let (fit, one, export, orig, save) = ctx.input(|i| {
+            (
                 i.key_pressed(Key::F),
                 i.key_pressed(Key::Num1),
                 i.modifiers.command && i.key_pressed(Key::E),
@@ -472,6 +562,9 @@ impl IyrApp {
         }
         if right {
             self.step(ctx, 1);
+        }
+        if remove && let Some(i) = self.current {
+            self.remove_from_strip(ctx, i);
         }
         if fit {
             self.view = ViewState {

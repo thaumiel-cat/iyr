@@ -570,11 +570,11 @@ pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
                     ui.checkbox(&mut app.export.overwrite, "Overwrite existing");
                 });
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut app.export.all_in_folder, false, "This image");
+                    ui.radio_value(&mut app.export.whole_strip, false, "This image");
                     ui.radio_value(
-                        &mut app.export.all_in_folder,
+                        &mut app.export.whole_strip,
                         true,
-                        format!("All {} in folder", app.files.len()),
+                        format!("All {} on film strip", app.files.len()),
                     );
                 });
             });

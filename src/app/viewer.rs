@@ -13,7 +13,7 @@ pub fn central(app: &mut IyrApp, ui: &mut egui::Ui) {
 
         let Some(tex) = app.texture.clone() else {
             let msg = if app.files.is_empty() {
-                "Open a folder or drop an image here\n\nCtrl+O  open file    Left/Right  browse    F  fit    1  zoom 1:1\n\\ (hold)  show original    Ctrl+E  export"
+                "Open a folder or drop an image here\n\nCtrl+O  open file    Arrows  browse    Del  remove from strip    F  fit    1  zoom 1:1\n\\ (hold)  show original    Ctrl+E  export"
             } else if let Some(e) = &app.error {
                 e.as_str()
             } else {

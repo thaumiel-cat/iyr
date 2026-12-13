@@ -20,7 +20,21 @@ pub fn filmstrip(app: &mut IyrApp, ui: &mut egui::Ui) {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     ui.strong(name).on_hover_text(f.display().to_string());
-                    ui.weak(format!("{} images", app.files.len()));
+                    let removed = app.removed_count();
+                    if removed == 0 {
+                        ui.weak(format!("{} images", app.files.len()));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak(format!("{} images, {removed} removed", app.files.len()));
+                            if ui
+                                .small_button("↺ Restore")
+                                .on_hover_text("Put the removed images back on the film strip")
+                                .clicked()
+                            {
+                                app.restore_strip();
+                            }
+                        });
+                    }
                 }
                 None => {
                     ui.weak("No folder open");
@@ -30,6 +44,7 @@ pub fn filmstrip(app: &mut IyrApp, ui: &mut egui::Ui) {
 
             let width = ui.available_width() - 8.0;
             let mut clicked = None;
+            let mut remove = None;
             // Scroll to the selection only once each time it changes, so the
             // list can still be scrolled freely by hand.
             let scroll_to = app
@@ -113,6 +128,37 @@ pub fn filmstrip(app: &mut IyrApp, ui: &mut egui::Ui) {
                                 Color32::LIGHT_GRAY
                             },
                         );
+                        resp.context_menu(|ui| {
+                            if ui.button("Remove from film strip").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        if ui.rect_contains_pointer(rect) {
+                            // Painted by hand: `ui.put` would move the layout cursor.
+                            let btn = egui::Rect::from_min_size(
+                                egui::pos2(rect.max.x - 26.0, rect.min.y + 6.0),
+                                Vec2::splat(20.0),
+                            );
+                            let x = ui
+                                .interact(btn, resp.id.with("remove"), Sense::click())
+                                .on_hover_text("Remove from film strip (Delete)");
+                            let bg = if x.hovered() {
+                                Color32::from_rgb(170, 50, 50)
+                            } else {
+                                Color32::from_black_alpha(170)
+                            };
+                            painter.rect_filled(btn, 4.0, bg);
+                            painter.text(
+                                btn.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "✕",
+                                egui::FontId::proportional(13.0),
+                                Color32::WHITE,
+                            );
+                            if x.clicked() {
+                                remove = Some(i);
+                            }
+                        }
                         if resp.clicked() {
                             clicked = Some(i);
                         }
@@ -122,8 +168,10 @@ pub fn filmstrip(app: &mut IyrApp, ui: &mut egui::Ui) {
                         ui.add_space(2.0);
                     }
                 });
-            if let Some(i) = clicked {
-                let ctx = ui.ctx().clone();
+            let ctx = ui.ctx().clone();
+            if let Some(i) = remove {
+                app.remove_from_strip(&ctx, i);
+            } else if let Some(i) = clicked {
                 app.select(&ctx, i);
             }
         });
