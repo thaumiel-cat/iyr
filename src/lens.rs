@@ -1,11 +1,16 @@
-//! Lens distortion profiles from the embedded lensfun database
-//! (`data/lensfun.tsv`, CC BY-SA 3.0; see `data/LENSFUN.md`).
+//! Lens profiles (distortion, TCA, vignetting) from the embedded lensfun
+//! database (`data/lensfun.tsv`, CC BY-SA 3.0; see `data/LENSFUN.md`).
 //!
-//! Lensfun's models describe where an undistorted point lands on the sensor:
-//! `r_d = r_u · P(r_u)`, with `r` in Hugin units (1 = half the short side of a
-//! sensor with the lens's calibration crop factor and aspect ratio). Only the
-//! shape of `P` matters here: [`crate::pipeline::apply_lens`] rescales the
-//! result to fill the frame anyway.
+//! Lensfun's distortion models describe where an undistorted point lands on
+//! the sensor: `r_d = r_u · P(r_u)`, with `r` in Hugin units (1 = half the
+//! short side of a sensor with the lens's calibration crop factor and aspect
+//! ratio). Only the shape of `P` matters here: [`crate::pipeline::apply_lens`]
+//! rescales the result to fill the frame anyway.
+//!
+//! TCA (lateral chromatic aberration) uses the same units on the distorted
+//! image: red is found at `r · Tca::red(r)` where green is at `r`. Vignetting
+//! uses `r = 1` at the corner of the calibration sensor: brightness there is
+//! `Vignetting::eval(r)` times the centre's.
 
 use std::sync::OnceLock;
 
@@ -46,6 +51,101 @@ impl Radial {
     }
 }
 
+/// Lensfun's poly3 TCA model, `[vr, vb, cr, cb, br, bb]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tca(pub [f64; 6]);
+
+impl Tca {
+    fn parse(s: &str) -> Option<Self> {
+        let t: Vec<f64> = s
+            .split(',')
+            .map(|v| v.parse().ok().filter(|v: &f64| v.is_finite()))
+            .collect::<Option<_>>()?;
+        Some(Self(t.try_into().ok()?))
+    }
+
+    /// Radial scale of the red channel relative to green at `r`.
+    pub fn red(&self, r: f64) -> f64 {
+        let [vr, _, cr, _, br, _] = self.0;
+        vr + r * (cr + r * br)
+    }
+
+    /// Radial scale of the blue channel relative to green at `r`.
+    pub fn blue(&self, r: f64) -> f64 {
+        let [_, vb, _, cb, _, bb] = self.0;
+        vb + r * (cb + r * bb)
+    }
+
+    fn lerp(&self, other: &Self, t: f64) -> Self {
+        Self(std::array::from_fn(|i| {
+            self.0[i] + (other.0[i] - self.0[i]) * t
+        }))
+    }
+}
+
+/// Lensfun's pa vignetting model, `[k1, k2, k3]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vignetting(pub [f64; 3]);
+
+impl Vignetting {
+    fn parse(s: &str) -> Option<Self> {
+        let t: Vec<f64> = s
+            .split(',')
+            .map(|v| v.parse().ok().filter(|v: &f64| v.is_finite()))
+            .collect::<Option<_>>()?;
+        Some(Self(t.try_into().ok()?))
+    }
+
+    /// Relative brightness at `r`: `1 + k1·r² + k2·r⁴ + k3·r⁶`.
+    pub fn eval(&self, r: f64) -> f64 {
+        let [k1, k2, k3] = self.0;
+        let r2 = r * r;
+        1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    }
+
+    fn lerp(&self, other: &Self, t: f64) -> Self {
+        Self(std::array::from_fn(|i| {
+            self.0[i] + (other.0[i] - self.0[i]) * t
+        }))
+    }
+}
+
+/// Linear interpolation in a sorted table, held at the ends. `None` when the
+/// table is empty.
+fn interp<T: Copy>(table: &[(f32, T)], x: f32, lerp: impl Fn(&T, &T, f64) -> T) -> Option<T> {
+    let i = table.partition_point(|(k, _)| *k < x);
+    if i == 0 {
+        return table.first().map(|e| e.1);
+    }
+    if i == table.len() {
+        return Some(table[i - 1].1);
+    }
+    let ((x0, v0), (x1, v1)) = (table[i - 1], table[i]);
+    Some(lerp(&v0, &v1, ((x - x0) / (x1 - x0)) as f64))
+}
+
+/// Parses `key=terms;...` into a sorted table without duplicate keys.
+fn parse_table<K: PartialOrd + Copy, T>(
+    s: &str,
+    key: impl Fn(&str) -> Option<K>,
+    terms: impl Fn(&str) -> Option<T>,
+) -> Vec<(K, T)> {
+    let mut t: Vec<(K, T)> = s
+        .split(';')
+        .filter_map(|c| {
+            let (k, v) = c.split_once('=')?;
+            Some((key(k)?, terms(v)?))
+        })
+        .collect();
+    t.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("keys are finite"));
+    t.dedup_by(|a, b| a.0 == b.0);
+    t
+}
+
+fn positive(s: &str) -> Option<f32> {
+    s.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0)
+}
+
 #[derive(Debug, Clone)]
 pub struct Lens {
     pub maker: String,
@@ -55,36 +155,87 @@ pub struct Lens {
     pub crop: f32,
     /// Aspect ratio (long / short) of that sensor.
     pub aspect: f32,
-    /// Distortion by focal length (mm), sorted, never empty.
+    /// Distortion by focal length (mm), sorted.
     calib: Vec<(f32, Radial)>,
+    /// TCA by focal length (mm), sorted.
+    tca: Vec<(f32, Tca)>,
+    /// Vignetting by focal length (mm), then aperture (f-number), sorted.
+    vig: Vec<(f32, Vec<(f32, Vignetting)>)>,
+    /// Shortest and longest calibrated focal length, of any kind.
+    focal_range: (f32, f32),
     tokens: Vec<String>,
 }
 
 impl Lens {
     /// Shortest and longest calibrated focal lengths.
     pub fn focal_range(&self) -> (f32, f32) {
-        (self.calib[0].0, self.calib[self.calib.len() - 1].0)
+        self.focal_range
+    }
+
+    pub fn has_distortion(&self) -> bool {
+        !self.calib.is_empty()
+    }
+
+    pub fn has_tca(&self) -> bool {
+        !self.tca.is_empty()
+    }
+
+    pub fn has_vignetting(&self) -> bool {
+        !self.vig.is_empty()
     }
 
     /// Distortion at `focal` mm, interpolated between calibrations and held
     /// at the ends.
-    pub fn radial_at(&self, focal: f32) -> Radial {
-        let c = &self.calib;
-        let i = c.partition_point(|(f, _)| *f < focal);
-        if i == 0 {
-            return c[0].1;
-        }
-        if i == c.len() {
-            return c[i - 1].1;
-        }
-        let ((f0, r0), (f1, r1)) = (c[i - 1], c[i]);
-        r0.lerp(&r1, ((focal - f0) / (f1 - f0)) as f64)
+    pub fn radial_at(&self, focal: f32) -> Option<Radial> {
+        interp(&self.calib, focal, Radial::lerp)
+    }
+
+    /// TCA at `focal` mm, interpolated and held at the ends like distortion.
+    pub fn tca_at(&self, focal: f32) -> Option<Tca> {
+        interp(&self.tca, focal, Tca::lerp)
+    }
+
+    /// Vignetting at `focal` mm and f-number `aperture`: interpolated in
+    /// stops between calibrated apertures, then linearly in focal length,
+    /// and held at the ends of both.
+    pub fn vignetting_at(&self, focal: f32, aperture: f32) -> Option<Vignetting> {
+        let stops = aperture.max(0.1).log2();
+        let at_focal: Vec<(f32, Vignetting)> = self
+            .vig
+            .iter()
+            .map(|(f, by_ap)| {
+                let in_stops: Vec<(f32, Vignetting)> =
+                    by_ap.iter().map(|&(a, v)| (a.log2(), v)).collect();
+                let v = interp(&in_stops, stops, Vignetting::lerp).expect("never empty");
+                (*f, v)
+            })
+            .collect();
+        interp(&at_focal, focal, Vignetting::lerp)
+    }
+
+    /// Calibrated apertures (f-numbers), widest first, across all focal
+    /// lengths.
+    pub fn vignetting_apertures(&self) -> Vec<f32> {
+        let mut a: Vec<f32> = self
+            .vig
+            .iter()
+            .flat_map(|(_, v)| v.iter().map(|e| e.0))
+            .collect();
+        a.sort_by(f32::total_cmp);
+        a.dedup();
+        a
     }
 
     /// Factor from image half-diagonals to this lens's Hugin units, for an
     /// image from a sensor with crop factor `image_crop`.
     pub fn hugin_scale(&self, image_crop: f32) -> f64 {
         (self.crop as f64 / image_crop as f64) * (self.aspect as f64).hypot(1.0)
+    }
+
+    /// Factor from image half-diagonals to the units of [`Vignetting`] (the
+    /// calibration sensor's half-diagonal).
+    pub fn vignetting_scale(&self, image_crop: f32) -> f64 {
+        self.crop as f64 / image_crop as f64
     }
 
     /// Model, with the maker in front if the model doesn't already say it.
@@ -228,22 +379,40 @@ impl Db {
                         });
                     }
                 }
-                ["L", maker, model, mount, crop, aspect, cal] => {
+                ["L", maker, model, mount, crop, aspect, cal, rest @ ..] if rest.len() <= 2 => {
                     let (Ok(crop), Ok(aspect)) = (crop.parse::<f32>(), aspect.parse::<f32>())
                     else {
                         continue;
                     };
-                    let mut calib: Vec<(f32, Radial)> = cal
-                        .split(';')
-                        .filter_map(|c| {
-                            let (focal, terms) = c.split_once('=')?;
-                            let focal: f32 = focal.parse().ok().filter(|f: &f32| *f > 0.0)?;
-                            Some((focal, Radial::parse(terms)?))
-                        })
-                        .collect();
-                    calib.sort_by(|a, b| a.0.total_cmp(&b.0));
-                    calib.dedup_by(|a, b| a.0 == b.0);
-                    if calib.is_empty() || crop <= 0.0 || aspect < 1.0 {
+                    let calib = parse_table(cal, positive, Radial::parse);
+                    let tca = parse_table(rest.first().unwrap_or(&""), positive, Tca::parse);
+                    let mut vig: Vec<(f32, Vec<(f32, Vignetting)>)> = Vec::new();
+                    let flat = parse_table(
+                        rest.get(1).unwrap_or(&""),
+                        |k| {
+                            let (f, a) = k.split_once('@')?;
+                            Some((positive(f)?, positive(a)?))
+                        },
+                        Vignetting::parse,
+                    );
+                    for ((f, a), v) in flat {
+                        match vig.last_mut() {
+                            Some((lf, by_ap)) if *lf == f => by_ap.push((a, v)),
+                            _ => vig.push((f, vec![(a, v)])),
+                        }
+                    }
+                    let focals = calib
+                        .iter()
+                        .map(|e| e.0)
+                        .chain(tca.iter().map(|e| e.0))
+                        .chain(vig.iter().map(|e| e.0));
+                    let focal_range = focals.fold(None, |r: Option<(f32, f32)>, f| {
+                        Some(r.map_or((f, f), |(lo, hi)| (lo.min(f), hi.max(f))))
+                    });
+                    let Some(focal_range) = focal_range else {
+                        continue;
+                    };
+                    if crop <= 0.0 || aspect < 1.0 {
                         continue;
                     }
                     let mut lens = Lens {
@@ -253,6 +422,9 @@ impl Db {
                         crop,
                         aspect,
                         calib,
+                        tca,
+                        vig,
+                        focal_range,
                         tokens: Vec::new(),
                     };
                     lens.tokens = tokens(&lens.label());
@@ -369,6 +541,50 @@ impl Db {
     }
 }
 
+/// What a photo says about its lens and camera.
+#[derive(Debug, Clone, Default)]
+pub struct PhotoLens {
+    pub focal: Option<f32>,
+    pub crop: Option<f32>,
+    pub aperture: Option<f32>,
+    /// Make and model, for display.
+    pub camera: String,
+    /// The lens name in the photo's EXIF (may be empty).
+    pub lens_name: String,
+    pub make: String,
+}
+
+impl PhotoLens {
+    pub fn from_meta(m: &crate::metadata::RawMetadata) -> Self {
+        let focal = (m.focal_length.is_finite() && m.focal_length > 0.0).then_some(m.focal_length);
+        let crop = db().camera_crop(&m.make, &m.model).or_else(|| {
+            focal
+                .filter(|_| m.focal_length_35mm > 0)
+                .map(|f| m.focal_length_35mm as f32 / f)
+        });
+        let aperture = (m.aperture.is_finite() && m.aperture > 0.0).then_some(m.aperture);
+        Self {
+            focal,
+            crop,
+            aperture,
+            camera: format!("{} {}", m.make, m.model).trim().to_string(),
+            lens_name: m.lens.trim().to_string(),
+            make: m.make.clone(),
+        }
+    }
+
+    /// A profile for `lens` at this photo's focal length, crop factor and
+    /// aperture (falling back to the lens's own where the photo doesn't say).
+    pub fn profile(&self, lens: LensId) -> crate::params::LensProfile {
+        crate::params::LensProfile::new(
+            lens,
+            self.focal.unwrap_or(f32::NAN),
+            self.crop.unwrap_or(f32::NAN),
+            self.aperture.unwrap_or(f32::NAN),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,7 +605,7 @@ mod tests {
             // Every profile is sane at its calibrated focal lengths: P > 0
             // across the frame (no fold-over).
             for &(f, _) in &l.calib {
-                let rad = l.radial_at(f);
+                let rad = l.radial_at(f).unwrap();
                 let edge = l.hugin_scale(l.crop);
                 for i in 0..=20 {
                     let r = edge * i as f64 / 20.0;
@@ -397,6 +613,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tca_and_vignetting_data_are_sane() {
+        let db = db();
+        let (mut tca, mut vig) = (0, 0);
+        for l in &db.lenses {
+            let edge = l.hugin_scale(l.crop);
+            for &(f, _) in &l.tca {
+                let t = l.tca_at(f).unwrap();
+                tca += 1;
+                for i in 0..=10 {
+                    let r = edge * i as f64 / 10.0;
+                    // Fringes are a fraction of a percent, never more than 2%.
+                    assert!((t.red(r) - 1.0).abs() < 0.02, "{} {f}mm", l.model);
+                    assert!((t.blue(r) - 1.0).abs() < 0.02, "{} {f}mm", l.model);
+                }
+            }
+            for (f, by_ap) in &l.vig {
+                for &(a, _) in by_ap {
+                    let v = l.vignetting_at(*f, a).unwrap();
+                    vig += 1;
+                    // Positive and at most a little above 1 over most of the
+                    // calibration sensor's frame. Some fits go wild in the
+                    // extreme corners (about 80 of 13,000 dip to zero or
+                    // below, mostly compacts and lenses made for in-camera
+                    // correction, whose distortion correction crops those
+                    // corners away); the pipeline caps the gain there.
+                    for i in 0..=8 {
+                        let r = i as f64 / 10.0;
+                        let c = v.eval(r);
+                        assert!(c > 0.1 && c < 1.3, "{} {f}mm f/{a}: {c} at {r}", l.model);
+                    }
+                }
+            }
+        }
+        assert!(tca > 3000 && vig > 5000, "{tca} TCA, {vig} vignetting");
+        // A lens with only some kinds of calibration still loads.
+        assert!(db.lenses.iter().any(|l| !l.has_distortion()));
+    }
+
+    #[test]
+    fn vignetting_and_tca_interpolation() {
+        let db = db();
+        let id = db
+            .find_name("Sony E PZ 16-50mm f/3.5-5.6 OSS I/II")
+            .unwrap();
+        let l = db.lens(id);
+        assert!(l.has_distortion() && l.has_tca() && l.has_vignetting());
+        assert_eq!(l.vignetting_apertures()[0], 3.5);
+        // Calibrated points are reproduced exactly.
+        let at35 = l.vignetting_at(16.0, 3.5).unwrap();
+        assert_eq!(at35.0, [-0.6128, -0.6331, 0.2769]);
+        let at5 = l.vignetting_at(16.0, 5.0).unwrap();
+        // Between apertures: between the two, by stops.
+        let mid = l
+            .vignetting_at(16.0, 3.5 * 2f32.powf(0.5 * (5.0f32 / 3.5).log2()))
+            .unwrap();
+        for i in 0..3 {
+            let (a, b) = (at35.0[i].min(at5.0[i]), at35.0[i].max(at5.0[i]));
+            assert!(mid.0[i] >= a - 1e-9 && mid.0[i] <= b + 1e-9);
+            assert!((mid.0[i] - (at35.0[i] + at5.0[i]) / 2.0).abs() < 1e-4);
+        }
+        // Held at the ends of both apertures and focal lengths.
+        assert_eq!(l.vignetting_at(16.0, 1.0), Some(at35));
+        assert_eq!(l.vignetting_at(1.0, 3.5), Some(at35));
+        // Wider open vignettes more (darker corner).
+        assert!(at35.eval(1.0) < l.vignetting_at(16.0, 8.0).unwrap().eval(1.0));
+        let t16 = l.tca_at(16.0).unwrap();
+        assert_eq!(t16.0, [1.000006, 1.000369, 0.0, 0.0, 0.0002723, -0.0002083]);
+        assert_eq!(l.tca_at(10.0), Some(t16));
+        assert!((t16.red(1.0) - (1.000006 + 0.0002723)).abs() < 1e-12);
+        assert!((t16.blue(2.0) - (1.000369 - 4.0 * 0.0002083)).abs() < 1e-12);
     }
 
     #[test]
@@ -420,10 +709,10 @@ mod tests {
         let id = db().find_name("Canon EF 16-35mm f/2.8L II USM").unwrap();
         let l = db().lens(id);
         assert_eq!(l.focal_range(), (16.0, 35.0));
-        let (a, b) = (l.radial_at(16.0), l.radial_at(19.0));
-        assert_eq!(l.radial_at(1.0), a);
+        let (a, b) = (l.radial_at(16.0).unwrap(), l.radial_at(19.0).unwrap());
+        assert_eq!(l.radial_at(1.0), Some(a));
         assert_eq!(l.radial_at(500.0), l.radial_at(35.0));
-        let mid = l.radial_at(17.5);
+        let mid = l.radial_at(17.5).unwrap();
         for i in 0..5 {
             assert!((mid.0[i] - (a.0[i] + b.0[i]) / 2.0).abs() < 1e-9);
         }

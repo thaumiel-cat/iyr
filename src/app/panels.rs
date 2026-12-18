@@ -6,10 +6,10 @@ use egui::{Color32, RichText, Sense, Slider, Vec2};
 
 use super::IyrApp;
 use crate::export::Format;
-use crate::lens::{self, LensId};
+use crate::lens::{self, LensId, PhotoLens};
 use crate::params::{
-    Demosaic, DevelopParams, EditParams, Geometry, Highlights, LensParams, LensProfile, ToneParams,
-    WhiteBalance,
+    Demosaic, DevelopParams, EditParams, Geometry, Highlights, LensParams, LensProfile,
+    Perspective, ToneParams, WhiteBalance,
 };
 use crate::pipeline::{PLAIN_EXTENSIONS, RAW_EXTENSIONS};
 
@@ -439,6 +439,18 @@ fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
     let mut reset = false;
     section(
         ui,
+        "Perspective",
+        false,
+        || reset = true,
+        |ui| perspective_controls(ui, &mut e.perspective),
+    );
+    if reset {
+        e.perspective = Default::default();
+    }
+
+    let mut reset = false;
+    section(
+        ui,
         "Crop & rotate",
         false,
         || reset = true,
@@ -488,50 +500,22 @@ fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
                 geometry: app.edit.geometry,
                 ..c
             };
-            // A pasted lens profile keeps its lens but takes this photo's
-            // focal length and camera.
+            // A pasted lens profile keeps its lens and which corrections are
+            // on, but takes this photo's focal length, aperture and camera.
             if let (Some(p), Some(photo)) = (
                 &mut app.edit.lens.profile,
                 app.meta.as_ref().map(PhotoLens::from_meta),
             ) {
-                *p = photo.profile(p.lens);
+                *p = LensProfile {
+                    distortion: p.distortion,
+                    tca: p.tca,
+                    vignetting: p.vignetting,
+                    vignetting_amount: p.vignetting_amount,
+                    ..photo.profile(p.lens)
+                };
             }
         }
     });
-}
-
-/// What the current photo says about its lens and camera.
-struct PhotoLens {
-    focal: Option<f32>,
-    crop: Option<f32>,
-    camera: String,
-}
-
-impl PhotoLens {
-    fn from_meta(m: &crate::metadata::RawMetadata) -> Self {
-        let focal = (m.focal_length.is_finite() && m.focal_length > 0.0).then_some(m.focal_length);
-        let crop = lens::db().camera_crop(&m.make, &m.model).or_else(|| {
-            focal
-                .filter(|_| m.focal_length_35mm > 0)
-                .map(|f| m.focal_length_35mm as f32 / f)
-        });
-        let camera = format!("{} {}", m.make, m.model).trim().to_string();
-        Self {
-            focal,
-            crop,
-            camera,
-        }
-    }
-
-    /// A profile for `lens` at this photo's focal length and crop factor
-    /// (falling back to the lens's own where the photo doesn't say).
-    fn profile(&self, lens: LensId) -> LensProfile {
-        LensProfile::new(
-            lens,
-            self.focal.unwrap_or(f32::NAN),
-            self.crop.unwrap_or(f32::NAN),
-        )
-    }
 }
 
 /// The lens the current photo's EXIF names, if it is in the database.
@@ -557,7 +541,7 @@ fn lens_controls(
     let db = lens::db();
     let choose = |id: LensId| match photo {
         Some(p) => p.profile(id),
-        None => LensProfile::new(id, f32::NAN, f32::NAN),
+        None => LensProfile::new(id, f32::NAN, f32::NAN, f32::NAN),
     };
 
     match &mut l.profile {
@@ -601,6 +585,78 @@ fn lens_controls(
                     p.crop = c;
                 }
             });
+            if lens.has_vignetting() {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut p.aperture)
+                            .range(crate::params::APERTURE_RANGE)
+                            .speed(0.05)
+                            .max_decimals(1)
+                            .prefix("f/"),
+                    )
+                    .on_hover_text("The aperture the photo was taken at, for vignetting");
+                    ui.label("Aperture");
+                    if let Some(photo) = photo
+                        && let Some(a) = photo.aperture
+                        && (a - p.aperture).abs() > 1e-3
+                        && ui
+                            .small_button("From photo")
+                            .on_hover_text(format!("f/{a:.1}"))
+                            .clicked()
+                    {
+                        p.aperture = a;
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                let toggle = |ui: &mut egui::Ui, on: &mut bool, has: bool, name, what| {
+                    ui.add_enabled(has, egui::Checkbox::new(on, name))
+                        .on_hover_text(what)
+                        .on_disabled_hover_text("Not calibrated for this lens");
+                };
+                toggle(
+                    ui,
+                    &mut p.distortion,
+                    lens.has_distortion(),
+                    "Distortion",
+                    "Straighten lines curved by the lens",
+                );
+                toggle(
+                    ui,
+                    &mut p.tca,
+                    lens.has_tca(),
+                    "Fringing",
+                    "Remove red/cyan and blue/yellow fringes along edges \
+                     towards the corners (lateral chromatic aberration)",
+                );
+                toggle(
+                    ui,
+                    &mut p.vignetting,
+                    lens.has_vignetting(),
+                    "Vignetting",
+                    "Brighten corners darkened by the lens",
+                );
+            });
+            if p.vignetting && lens.has_vignetting() {
+                let r = ui
+                    .add(
+                        Slider::new(
+                            &mut p.vignetting_amount,
+                            crate::params::VIGNETTING_AMOUNT_RANGE,
+                        )
+                        .text("Vignetting amount")
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .on_hover_text(
+                        "How strongly to apply the profile's vignetting correction. \
+                         Lower it if the corners come out too bright: some \
+                         calibrations overcorrect for some cameras.\n\
+                         Double-click to reset to 100%.",
+                    );
+                if r.double_clicked() {
+                    p.vignetting_amount = 1.0;
+                }
+            }
             ui.horizontal(|ui| {
                 if ui.button("Remove profile").clicked() {
                     l.profile = None;
@@ -653,26 +709,106 @@ fn lens_controls(
     }
 
     ui.add_space(4.0);
-    let r = ui
-        .add(
-            Slider::new(&mut l.distortion, crate::params::DISTORTION_RANGE)
-                .text(if l.profile.is_some() {
-                    "Fine-tune"
-                } else {
-                    "Distortion"
-                })
-                .custom_formatter(|v, _| format!("{:+.0}", v * 100.0)),
-        )
-        .on_hover_text(
-            "Straightens curved lines near the edges.\n\
-             Right: fixes barrel distortion (lines bow outwards, wide angles).\n\
-             Left: fixes pincushion (lines bow inwards, telephotos).\n\
-             The image is zoomed slightly to fill the frame. Double-click to reset.",
-        );
-    if r.double_clicked() {
-        l.distortion = 0.0;
-    }
+    ui.weak(if l.profile.is_some() {
+        "Fine-tune"
+    } else {
+        "Manual"
+    });
+    let manual = |ui: &mut egui::Ui, v: &mut f32, range, name: &str, what: &str| {
+        let r = ui
+            .add(
+                Slider::new(v, range)
+                    .text(name)
+                    .custom_formatter(|v, _| format!("{:+.0}", v * 100.0)),
+            )
+            .on_hover_text(format!("{what}\nDouble-click to reset."));
+        if r.double_clicked() {
+            *v = 0.0;
+        }
+    };
+    manual(
+        ui,
+        &mut l.distortion,
+        crate::params::DISTORTION_RANGE,
+        "Distortion",
+        "Straightens curved lines near the edges.\n\
+         Right: fixes barrel distortion (lines bow outwards, wide angles).\n\
+         Left: fixes pincushion (lines bow inwards, telephotos).\n\
+         The image is zoomed slightly to fill the frame.",
+    );
+    manual(
+        ui,
+        &mut l.vignetting,
+        crate::params::VIGNETTING_RANGE,
+        "Vignetting",
+        "Right brightens dark corners (up to one stop), left darkens them.",
+    );
+    manual(
+        ui,
+        &mut l.ca_red,
+        crate::params::CA_RANGE,
+        "Red fringe",
+        "Moves the red channel outwards (right) or inwards (left) from the \
+         centre. Zoom in on a high-contrast edge near a corner and move it \
+         until red or cyan fringes disappear.",
+    );
+    manual(
+        ui,
+        &mut l.ca_blue,
+        crate::params::CA_RANGE,
+        "Blue fringe",
+        "Moves the blue channel outwards (right) or inwards (left) from the \
+         centre, to remove blue or yellow fringes.",
+    );
     ui.weak("Lens profiles from lensfun (CC BY-SA 3.0)");
+}
+
+fn perspective_controls(ui: &mut egui::Ui, p: &mut Perspective) {
+    let row = |ui: &mut egui::Ui, v: &mut f32, range, name: &str, unit: bool, what: &str| {
+        let r = ui
+            .add(
+                Slider::new(v, range)
+                    .text(name)
+                    .custom_formatter(move |v, _| {
+                        if unit {
+                            format!("{v:+.1}°")
+                        } else {
+                            format!("{:+.0}", v * 100.0)
+                        }
+                    }),
+            )
+            .on_hover_text(format!("{what}\nDouble-click to reset."));
+        if r.double_clicked() {
+            *v = 0.0;
+        }
+    };
+    row(
+        ui,
+        &mut p.vertical,
+        crate::params::PERSPECTIVE_RANGE,
+        "Vertical",
+        false,
+        "Right widens the top: makes walls that lean together (camera tilted \
+         up) parallel. Left widens the bottom.",
+    );
+    row(
+        ui,
+        &mut p.horizontal,
+        crate::params::PERSPECTIVE_RANGE,
+        "Horizontal",
+        false,
+        "Right widens the right side, left the left side: for a wall shot \
+         at an angle.",
+    );
+    row(
+        ui,
+        &mut p.straighten,
+        crate::params::STRAIGHTEN_RANGE,
+        "Straighten",
+        true,
+        "Rotates the photo, clockwise to the right, to level a horizon.",
+    );
+    ui.weak("The photo is zoomed to fill the frame.");
 }
 
 pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
@@ -782,6 +918,19 @@ pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {
                         format!("All {} on film strip", app.files.len()),
                     );
                 });
+                if app.export.whole_strip {
+                    ui.checkbox(
+                        &mut app.export.lens_for_all,
+                        "Use this image's lens correction for all",
+                    )
+                    .on_hover_text(
+                        "Every image gets this image's lens correction (profile, \
+                         fringing, vignetting and the manual sliders), at its own \
+                         focal length and aperture. Images taken with another lens \
+                         use that lens's profile, if it is in the database. \
+                         Perspective, crop and tone stay as set for each image.",
+                    );
+                }
             });
             ui.separator();
             ui.horizontal(|ui| {

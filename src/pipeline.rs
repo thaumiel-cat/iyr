@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::libraw::{RawProcessor, Rgb16Image};
 use crate::metadata::RawMetadata;
-use crate::params::{DevelopParams, EditParams, Geometry, LensParams, ToneParams};
+use crate::params::{DevelopParams, EditParams, Geometry, LensParams, Perspective, ToneParams};
 
 pub const RAW_EXTENSIONS: &[&str] = &[
     "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "cap", "dcr", "dcs", "dng", "drf", "eip",
@@ -171,128 +171,315 @@ pub fn crop_rect(w: u32, h: u32, crop: [f32; 4]) -> (u32, u32, u32, u32) {
     (x, y, cw, ch)
 }
 
-/// Rotate / flip / crop. `rotate` is taken modulo 4; crop insets are sanitised
-/// as in [`crop_rect`].
-pub fn apply_geometry(img: &Rgb16Image, g: &Geometry) -> Rgb16Image {
+/// Rotate / flip. `None` when there is nothing to do.
+fn orient(img: &Rgb16Image, g: &Geometry) -> Option<Rgb16Image> {
     let mut out = match g.rotate % 4 {
-        1 => imageops::rotate90(img),
-        2 => imageops::rotate180(img),
-        3 => imageops::rotate270(img),
-        _ => img.clone(),
+        1 => Some(imageops::rotate90(img)),
+        2 => Some(imageops::rotate180(img)),
+        3 => Some(imageops::rotate270(img)),
+        _ => None,
     };
     if g.flip_horizontal {
-        imageops::flip_horizontal_in_place(&mut out);
-    }
-    // `has_crop` is false for all-zero/negative/NaN insets, which sanitise to 0.
-    if g.has_crop() {
-        let (w, h) = out.dimensions();
-        let rect = crop_rect(w, h, g.crop);
-        if rect != (0, 0, w, h) {
-            let (x, y, cw, ch) = rect;
-            out = imageops::crop_imm(&out, x, y, cw, ch).to_image();
-        }
+        let mut o = out.unwrap_or_else(|| img.clone());
+        imageops::flip_horizontal_in_place(&mut o);
+        out = Some(o);
     }
     out
+}
+
+/// Crop as in [`crop_rect`]. `None` when nothing is cut.
+fn crop_image(img: &Rgb16Image, g: &Geometry) -> Option<Rgb16Image> {
+    // `has_crop` is false for all-zero/negative/NaN insets, which sanitise to 0.
+    if !g.has_crop() {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    let rect = crop_rect(w, h, g.crop);
+    if rect == (0, 0, w, h) {
+        return None;
+    }
+    let (x, y, cw, ch) = rect;
+    Some(imageops::crop_imm(img, x, y, cw, ch).to_image())
+}
+
+/// Rotate / flip / crop. `rotate` is taken modulo 4; crop insets are sanitised
+/// as in [`crop_rect`]. ([`render`] does the same in two steps, with the lens
+/// corrections in between.)
+#[cfg(test)]
+pub fn apply_geometry(img: &Rgb16Image, g: &Geometry) -> Rgb16Image {
+    let oriented = orient(img, g);
+    let base = oriented.as_ref().unwrap_or(img);
+    match crop_image(base, g) {
+        Some(c) => c,
+        None => oriented.unwrap_or_else(|| img.clone()),
+    }
 }
 
 /// Strength of the radial term at the slider's ends. Must stay below 1/3 so
 /// the mapping `r·(1 + k·r²)` is monotonic out to the corners (r = 1).
 const MAX_DISTORTION_K: f64 = 0.25;
+/// Stops of brightening in the corners at the vignetting slider's ends.
+const MAX_VIGNETTING_STOPS: f64 = 1.0;
+/// Relative channel scale at the fringe sliders' ends (0.2%: about 7 px in
+/// the corners of a 24 MP image).
+const MAX_CA: f64 = 0.002;
+/// Camera tilt at the perspective sliders' ends.
+const MAX_PERSPECTIVE_DEG: f64 = 30.0;
+/// Focal length assumed for perspective, in half-diagonals (about 26 mm on
+/// full frame). Only changes how strong a given slider value is.
+const PERSPECTIVE_FOCAL: f64 = 1.2;
+/// Most a profile may brighten a pixel (4 stops), against extrapolated
+/// nonsense. A few lenses need nearly that in their extreme corners wide open.
+const MAX_VIGNETTING_GAIN: f64 = 16.0;
 
-/// Radial coefficient `k` for a distortion slider value (sanitised). Positive
-/// slider values straighten barrel distortion, which samples *inwards* (k < 0).
-fn distortion_k(lens: &LensParams) -> f64 {
-    -(lens.sanitized().distortion as f64) * MAX_DISTORTION_K
+/// Every lens and perspective correction as one mapping. Coordinates are in
+/// half-diagonals of the image, centred, y down. An output pixel at `p`
+/// (after the fill-the-frame scale) samples green at [`Warp::green`]`(p)`;
+/// red and blue are scaled from there ([`Warp::red_blue`]); the result is
+/// multiplied by [`Warp::gain`].
+struct Warp {
+    /// Projective map `(x, y, 1) → H·(x, y, 1)`, for perspective.
+    persp: Option<[[f64; 3]; 3]>,
+    /// cos, sin of the straightening angle.
+    rot: Option<(f64, f64)>,
+    /// Profile distortion and its Hugin scale.
+    radial: Option<(crate::lens::Radial, f64)>,
+    /// Manual radial coefficient.
+    k: f64,
+    /// Profile TCA and its Hugin scale.
+    tca: Option<(crate::lens::Tca, f64)>,
+    /// Manual red / blue scales.
+    ca: (f64, f64),
+    /// Profile vignetting, its scale and its amount.
+    vig: Option<(crate::lens::Vignetting, f64, f64)>,
+    /// Manual vignetting, stops at r = 1 (output corners).
+    vig_stops: f64,
 }
 
-/// The radial map of `lens` as `g(r)`: an output pixel at distance `r` from
-/// the centre (in half-diagonals) samples the source at `r·g(r)`, before
-/// [`fill_scale`]. `None` when it is the identity.
-fn lens_map(lens: &LensParams) -> Option<impl Fn(f64) -> f64 + Sync + use<>> {
-    let lens = lens.sanitized();
-    let k = distortion_k(&lens);
-    let profile = lens.profile.map(|p| {
-        let l = crate::lens::db().lens(p.lens);
-        (l.radial_at(p.focal), l.hugin_scale(p.crop))
-    });
-    if k == 0.0 && profile.is_none() {
-        return None;
+impl Warp {
+    /// `None` when every correction is off.
+    fn new(lens: &LensParams, persp: &Perspective) -> Option<Self> {
+        let lens = lens.sanitized();
+        let persp = persp.sanitized();
+        let p = lens.profile.map(|p| (crate::lens::db().lens(p.lens), p));
+        let radial = p.and_then(|(l, p)| {
+            p.distortion
+                .then(|| l.radial_at(p.focal).map(|r| (r, l.hugin_scale(p.crop))))?
+        });
+        let tca = p.and_then(|(l, p)| {
+            p.tca
+                .then(|| l.tca_at(p.focal).map(|t| (t, l.hugin_scale(p.crop))))?
+        });
+        let vig = p.and_then(|(l, p)| {
+            p.vignetting.then(|| {
+                l.vignetting_at(p.focal, p.aperture)
+                    .map(|v| (v, l.vignetting_scale(p.crop), p.vignetting_amount as f64))
+            })?
+        });
+        let (v, h) = (persp.vertical as f64, persp.horizontal as f64);
+        let w = Self {
+            persp: (v != 0.0 || h != 0.0).then(|| homography(v, h)),
+            rot: (persp.straighten != 0.0).then(|| {
+                let a = (persp.straighten as f64).to_radians();
+                (a.cos(), a.sin())
+            }),
+            radial,
+            k: -(lens.distortion as f64) * MAX_DISTORTION_K,
+            tca,
+            ca: (
+                1.0 - lens.ca_red as f64 * MAX_CA,
+                1.0 - lens.ca_blue as f64 * MAX_CA,
+            ),
+            vig,
+            vig_stops: lens.vignetting as f64 * MAX_VIGNETTING_STOPS,
+        };
+        let identity = w.persp.is_none()
+            && w.rot.is_none()
+            && w.radial.is_none()
+            && w.k == 0.0
+            && w.tca.is_none()
+            && w.ca == (1.0, 1.0)
+            && w.vig.is_none()
+            && w.vig_stops == 0.0;
+        (!identity).then_some(w)
     }
-    Some(move |r: f64| {
-        let manual = 1.0 + k * r * r;
-        match profile {
-            Some((rad, rho)) => rad.eval(r * rho) * manual,
-            None => manual,
-        }
-    })
-}
 
-/// Scale that makes the corrected image fill the frame: the largest `s` for
-/// which every point `p` on the output border maps (to `s·p·g(|p|)`) inside
-/// the source. Coordinates are in units of the half-diagonal, so the frame is
-/// `±hx × ±hy`. Because the radial map is monotonic, the interior then maps
-/// inside as well.
-fn fill_scale(g: &impl Fn(f64) -> f64, hx: f64, hy: f64) -> f64 {
-    const N: usize = 512;
-    let mut s = f64::INFINITY;
-    let mut fit = |px: f64, py: f64| {
-        let g = g(px.hypot(py));
-        if g <= 0.0 {
-            return;
+    /// Where the green channel of output point `(x, y)` comes from. `None`
+    /// for a point perspective puts behind the camera.
+    fn green(&self, mut x: f64, mut y: f64) -> Option<(f64, f64)> {
+        if let Some(m) = &self.persp {
+            let z = m[2][0] * x + m[2][1] * y + m[2][2];
+            if z <= 1e-6 {
+                return None;
+            }
+            (x, y) = (
+                (m[0][0] * x + m[0][1] * y + m[0][2]) / z,
+                (m[1][0] * x + m[1][1] * y + m[1][2]) / z,
+            );
         }
-        if px.abs() > 0.0 {
-            s = s.min(hx / (px.abs() * g));
+        if let Some((c, s)) = self.rot {
+            (x, y) = (c * x + s * y, -s * x + c * y);
         }
-        if py.abs() > 0.0 {
-            s = s.min(hy / (py.abs() * g));
+        let r = x.hypot(y);
+        let mut g = 1.0 + self.k * r * r;
+        if let Some((rad, rho)) = &self.radial {
+            g *= rad.eval(r * rho);
         }
-    };
-    for i in 0..=N {
-        let t = i as f64 / N as f64 * 2.0 - 1.0;
-        fit(t * hx, hy);
-        fit(hx, t * hy);
+        Some((x * g, y * g))
     }
-    if s.is_finite() { s } else { 1.0 }
+
+    /// Scales from the green source position `(x, y)` to red's and blue's.
+    fn red_blue(&self, x: f64, y: f64) -> (f64, f64) {
+        let (mut red, mut blue) = self.ca;
+        if let Some((t, rho)) = &self.tca {
+            let r = x.hypot(y) * rho;
+            red *= t.red(r);
+            blue *= t.blue(r);
+        }
+        (red, blue)
+    }
+
+    /// Brightness factor for the green source position `(x, y)` of output
+    /// point `(ox, oy)` (unscaled: 1 at the frame's corners).
+    fn gain(&self, x: f64, y: f64, ox: f64, oy: f64) -> f64 {
+        let mut gain = 1.0;
+        if let Some((v, scale, amount)) = &self.vig {
+            // The amount scales the correction in stops; the cap applies to
+            // the result.
+            let c = v.eval(x.hypot(y) * scale).max(1.0 / MAX_VIGNETTING_GAIN);
+            gain = c.powf(-amount).min(MAX_VIGNETTING_GAIN);
+        }
+        if self.vig_stops != 0.0 {
+            gain *= (self.vig_stops * (ox * ox + oy * oy)).exp2();
+        }
+        gain
+    }
+
+    /// Largest scale `s` for which the output frame `±hx × ±hy`, scaled by
+    /// `s`, maps inside the source frame. The images of the scaled frames are
+    /// nested (the map is one-to-one), so containment is monotonic in `s` and
+    /// a bisection over the border finds it.
+    fn fill_scale(&self, hx: f64, hy: f64) -> f64 {
+        const N: usize = 256;
+        if self.persp.is_none() && self.rot.is_none() && self.radial.is_none() && self.k == 0.0 {
+            return 1.0;
+        }
+        let fits = |s: f64| {
+            let inside = |px: f64, py: f64| {
+                self.green(px * s, py * s).is_some_and(|(x, y)| {
+                    x.abs() <= hx * (1.0 + 1e-9) && y.abs() <= hy * (1.0 + 1e-9)
+                })
+            };
+            (0..=N).all(|i| {
+                let t = i as f64 / N as f64 * 2.0 - 1.0;
+                inside(t * hx, hy)
+                    && inside(t * hx, -hy)
+                    && inside(hx, t * hy)
+                    && inside(-hx, t * hy)
+            })
+        };
+        let (mut lo, mut hi) = (0.0, 1.0);
+        while fits(hi) {
+            lo = hi;
+            hi *= 2.0;
+            if hi > 64.0 {
+                return lo;
+            }
+        }
+        for _ in 0..40 {
+            let mid = (lo + hi) / 2.0;
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > 0.0 { lo } else { 1.0 }
+    }
 }
 
-/// Corrects radial (barrel / pincushion / moustache) lens distortion, from a
-/// lensfun profile and/or the manual slider, scaled to fill the frame so the
-/// size is unchanged. Works in normalised coordinates, so a preview and the
-/// full-size image match. Returns `None` when there is nothing to do.
-pub fn apply_lens(img: &Rgb16Image, lens: &LensParams) -> Option<Rgb16Image> {
+/// Perspective as a projective map from output to source: the camera is
+/// tilted (about the horizontal axis, by `v`) and panned (about the vertical
+/// axis, by `h`), each -1..1 of [`MAX_PERSPECTIVE_DEG`], and the result is
+/// recentred so the middle stays in the middle.
+fn homography(v: f64, h: f64) -> [[f64; 3]; 3] {
+    let f = PERSPECTIVE_FOCAL;
+    // Positive `v` widens the top: points at the top (y < 0) land further
+    // from the camera (larger z), so they sample a narrower part of the
+    // source. Likewise `h` and the right side.
+    let (a, b) = (
+        -(v * MAX_PERSPECTIVE_DEG).to_radians(),
+        -(h * MAX_PERSPECTIVE_DEG).to_radians(),
+    );
+    let (ca, sa, cb, sb) = (a.cos(), a.sin(), b.cos(), b.sin());
+    // R = Rx(a)·Ry(b), applied to the ray (x, y, f).
+    let r = [
+        [cb, 0.0, sb],
+        [sa * sb, ca, -sa * cb],
+        [-ca * sb, sa, ca * cb],
+    ];
+    // Source point = f·(R·d).xy / (R·d).z with d = (x, y, f), minus where
+    // the centre lands. As a matrix on (x, y, 1):
+    let (cx, cy) = (f * r[0][2] / r[2][2], f * r[1][2] / r[2][2]);
+    let row = |i: usize| [r[i][0], r[i][1], r[i][2] * f];
+    let (r0, r1, r2) = (row(0), row(1), row(2));
+    [
+        std::array::from_fn(|j| f * r0[j] - cx * r2[j]),
+        std::array::from_fn(|j| f * r1[j] - cy * r2[j]),
+        r2,
+    ]
+}
+
+/// Lens corrections (distortion, TCA, vignetting; from a lensfun profile
+/// and/or the manual sliders) and perspective / straightening, in one pass,
+/// scaled to fill the frame so the size is unchanged. Works in normalised
+/// coordinates, so a preview and the full-size image match. Returns `None`
+/// when there is nothing to do.
+pub fn apply_lens(img: &Rgb16Image, lens: &LensParams, persp: &Perspective) -> Option<Rgb16Image> {
     let (w, h) = img.dimensions();
     if w < 2 || h < 2 {
         return None;
     }
-    let g = lens_map(lens)?;
+    let warp = Warp::new(lens, persp)?;
     let (wf, hf) = (w as f64, h as f64);
     let half_diag = wf.hypot(hf) / 2.0;
-    let s = fill_scale(&g, wf / 2.0 / half_diag, hf / 2.0 / half_diag);
+    let s = warp.fill_scale(wf / 2.0 / half_diag, hf / 2.0 / half_diag);
     let src = img.as_raw();
     let (cx, cy) = (wf / 2.0, hf / 2.0);
+    let (wu, hu) = (w as usize, h as usize);
+    // Bilinear sample of channel `c` at a normalised position, clamped to
+    // the edge.
+    let sample = |c: usize, x: f64, y: f64| {
+        let sx = (x * half_diag + cx - 0.5).clamp(0.0, wf - 1.0);
+        let sy = (y * half_diag + cy - 0.5).clamp(0.0, hf - 1.0);
+        let (x0, y0) = (sx as usize, sy as usize);
+        let (x1, y1) = ((x0 + 1).min(wu - 1), (y0 + 1).min(hu - 1));
+        let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
+        let at = |xx: usize, yy: usize| src[(yy * wu + xx) * 3 + c] as f64;
+        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+        let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+        top * (1.0 - fy) + bot * fy
+    };
     let mut out = Rgb16Image::new(w, h);
-    out.par_chunks_mut(w as usize * 3)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let py = (y as f64 + 0.5 - cy) / half_diag;
-            for (x, d) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let px = (x as f64 + 0.5 - cx) / half_diag;
-                let m = s * g(px.hypot(py)) * half_diag;
-                // Source position in pixel-index space, clamped to the edge.
-                let sx = (px * m + cx - 0.5).clamp(0.0, wf - 1.0);
-                let sy = (py * m + cy - 0.5).clamp(0.0, hf - 1.0);
-                let (x0, y0) = (sx as usize, sy as usize);
-                let (x1, y1) = ((x0 + 1).min(w as usize - 1), (y0 + 1).min(h as usize - 1));
-                let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
-                let at =
-                    |xx: usize, yy: usize, c: usize| src[(yy * w as usize + xx) * 3 + c] as f64;
-                for (c, v) in d.iter_mut().enumerate() {
-                    let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
-                    let bot = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
-                    *v = (top * (1.0 - fy) + bot * fy).round() as u16;
-                }
+    out.par_chunks_mut(wu * 3).enumerate().for_each(|(y, row)| {
+        let oy = (y as f64 + 0.5 - cy) / half_diag;
+        for (x, d) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let ox = (x as f64 + 0.5 - cx) / half_diag;
+            // Behind the camera can't happen inside the fill scale; the
+            // centre is a safe stand-in.
+            let (gx, gy) = warp.green(ox * s, oy * s).unwrap_or((0.0, 0.0));
+            let (red, blue) = warp.red_blue(gx, gy);
+            let gain = warp.gain(gx, gy, ox, oy);
+            let v = [
+                sample(0, gx * red, gy * red),
+                sample(1, gx, gy),
+                sample(2, gx * blue, gy * blue),
+            ];
+            for (o, v) in d.iter_mut().zip(v) {
+                *o = (v * gain).round().clamp(0.0, 65535.0) as u16;
             }
-        });
+        }
+    });
     Some(out)
 }
 
@@ -456,14 +643,22 @@ pub fn apply_tone(img: &Rgb16Image, t: &ToneParams) -> Rgb16Image {
 
 /// Full edit: lens correction, geometry, then tone.
 pub fn render(linear: &Rgb16Image, edit: &EditParams, baseline_ev: f32) -> Rgb16Image {
-    let corrected = apply_lens(linear, &edit.lens);
-    let geo = apply_geometry(corrected.as_ref().unwrap_or(linear), &edit.geometry);
+    // Quarter turns and mirroring first, so perspective works in the
+    // orientation shown; the lens corrections are radial, so the order
+    // doesn't matter to them. Crop last.
+    let g = &edit.geometry;
+    let oriented = orient(linear, g);
+    let base = oriented.as_ref().unwrap_or(linear);
+    let corrected = apply_lens(base, &edit.lens, &edit.perspective);
+    let base = corrected.as_ref().unwrap_or(base);
+    let cropped = crop_image(base, g);
+    let geo = cropped.as_ref().unwrap_or(base);
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     let tone = ToneParams {
         exposure: finite(edit.tone.exposure) + finite(baseline_ev),
         ..edit.tone
     };
-    apply_tone(&geo, &tone)
+    apply_tone(geo, &tone)
 }
 
 /// Suggested exposure (stops) to bring the image to a pleasing mid-grey.
@@ -1471,6 +1666,10 @@ mod tests {
 
     // ------------------------------------------------------------------- lens
 
+    fn apply_lens_only(img: &Rgb16Image, l: &LensParams) -> Option<Rgb16Image> {
+        apply_lens(img, l, &Perspective::default())
+    }
+
     fn lens(d: f32) -> LensParams {
         LensParams {
             distortion: d,
@@ -1492,12 +1691,15 @@ mod tests {
     #[test]
     fn lens_zero_and_hostile_values_do_nothing() {
         let img = radial_img(40, 30);
-        assert!(apply_lens(&img, &lens(0.0)).is_none());
-        assert!(apply_lens(&img, &lens(f32::NAN)).is_none());
-        assert!(apply_lens(&Rgb16Image::new(1, 1), &lens(1.0)).is_none());
-        assert!(apply_lens(&Rgb16Image::new(0, 0), &lens(1.0)).is_none());
+        assert!(apply_lens_only(&img, &lens(0.0)).is_none());
+        assert!(apply_lens_only(&img, &lens(f32::NAN)).is_none());
+        assert!(apply_lens_only(&Rgb16Image::new(1, 1), &lens(1.0)).is_none());
+        assert!(apply_lens_only(&Rgb16Image::new(0, 0), &lens(1.0)).is_none());
         // Out of range is clamped, not wild.
-        assert_eq!(apply_lens(&img, &lens(50.0)), apply_lens(&img, &lens(1.0)));
+        assert_eq!(
+            apply_lens_only(&img, &lens(50.0)),
+            apply_lens_only(&img, &lens(1.0))
+        );
     }
 
     #[test]
@@ -1505,7 +1707,7 @@ mod tests {
         // A uniform image stays uniform: no black or smeared-in borders.
         let img = Rgb16Image::from_pixel(61, 37, image::Rgb([1000, 20000, 65535]));
         for d in [-1.0, -0.3, 0.3, 1.0] {
-            let out = apply_lens(&img, &lens(d)).unwrap();
+            let out = apply_lens_only(&img, &lens(d)).unwrap();
             assert_eq!(out, img, "distortion {d}");
         }
     }
@@ -1515,7 +1717,7 @@ mod tests {
         let img = radial_img(80, 50);
         let max_r = img.pixels().map(|p| p[0]).max().unwrap();
         for d in [-1.0, -0.5, 0.5, 1.0] {
-            let out = apply_lens(&img, &lens(d)).unwrap();
+            let out = apply_lens_only(&img, &lens(d)).unwrap();
             assert_eq!(out.dimensions(), (80, 50));
             for (x, y, p) in out.enumerate_pixels() {
                 assert!(p[0] <= max_r + 1);
@@ -1533,11 +1735,11 @@ mod tests {
         let mid_long = |i: &Rgb16Image| i.get_pixel(40, 0)[0];
         // Fixing barrel stretches the edges: corners pull in from the source
         // corner, the middle of the edge stays at the source edge.
-        let barrel = apply_lens(&img, &lens(1.0)).unwrap();
+        let barrel = apply_lens_only(&img, &lens(1.0)).unwrap();
         assert!(corner(&barrel) < corner(&img) * 9 / 10);
         assert!(mid_long(&barrel).abs_diff(mid_long(&img)) < 150);
         // Fixing pincushion squeezes the edges: corners stay, mid-edges pull in.
-        let pin = apply_lens(&img, &lens(-1.0)).unwrap();
+        let pin = apply_lens_only(&img, &lens(-1.0)).unwrap();
         assert!(corner(&pin).abs_diff(corner(&img)) < 150);
         assert!(mid_long(&pin) < mid_long(&img) * 9 / 10);
     }
@@ -1546,8 +1748,8 @@ mod tests {
     fn lens_preview_matches_full_size() {
         // Normalised coordinates: a downscaled render looks like the full one.
         let full = radial_img(400, 300);
-        let out = apply_lens(&full, &lens(0.7)).unwrap();
-        let small = apply_lens(&radial_img(200, 150), &lens(0.7)).unwrap();
+        let out = apply_lens_only(&full, &lens(0.7)).unwrap();
+        let small = apply_lens_only(&radial_img(200, 150), &lens(0.7)).unwrap();
         for (x, y) in [(0, 0), (100, 0), (50, 40), (199, 149)] {
             let a = out.get_pixel(2 * x + 1, 2 * y + 1)[0] as f64;
             let b = small.get_pixel(x, y)[0] as f64 * 2.0;
@@ -1585,8 +1787,8 @@ mod tests {
         let db = crate::lens::db();
         let id = db.find_name("Canon EF-S 18-55mm f/3.5-5.6 III").unwrap();
         let l = db.lens(id);
-        let profile = LensProfile::new(id, 18.0, l.crop);
-        let (rad, rho) = (l.radial_at(18.0), l.hugin_scale(l.crop));
+        let profile = LensProfile::new(id, 18.0, l.crop, 8.0);
+        let (rad, rho) = (l.radial_at(18.0).unwrap(), l.hugin_scale(l.crop));
         let (w, h) = (600u32, 400u32);
         let hd = (w as f64).hypot(h as f64) / 2.0;
         for line_x in [40.0, 120.0, 520.0] {
@@ -1612,11 +1814,16 @@ mod tests {
                 before > 2.0,
                 "x {line_x}: test line barely bends ({before})"
             );
+            // Distortion only: the line test is about geometry.
             let lens = LensParams {
-                profile: Some(profile),
+                profile: Some(LensProfile {
+                    tca: false,
+                    vignetting: false,
+                    ..profile
+                }),
                 ..Default::default()
             };
-            let fixed = apply_lens(&distorted, &lens).unwrap();
+            let fixed = apply_lens_only(&distorted, &lens).unwrap();
             let after = line_bend(&fixed);
             // Measured ~0.1-0.2px (from ~2.4px) for this lens.
             assert!(
@@ -1633,10 +1840,13 @@ mod tests {
         let id = db.find_name("Canon EF 16-35mm f/2.8L II USM").unwrap();
         let img = radial_img(90, 60);
         let at = |crop| {
-            apply_lens(
+            apply_lens_only(
                 &img,
                 &LensParams {
-                    profile: Some(LensProfile::new(id, 16.0, crop)),
+                    profile: Some(LensProfile {
+                        vignetting: false,
+                        ..LensProfile::new(id, 16.0, crop, 8.0)
+                    }),
                     ..Default::default()
                 },
             )
@@ -1656,10 +1866,247 @@ mod tests {
                 lens: id,
                 focal: f32::NAN,
                 crop: -3.0,
+                aperture: f32::NEG_INFINITY,
+                distortion: true,
+                tca: true,
+                vignetting: true,
+                vignetting_amount: f32::NAN,
             }),
             distortion: f32::INFINITY,
+            vignetting: f32::NAN,
+            ca_red: 1e9,
+            ca_blue: -1e9,
         };
-        assert_eq!(apply_lens(&img, &hostile).unwrap().dimensions(), (90, 60));
+        assert_eq!(
+            apply_lens_only(&img, &hostile).unwrap().dimensions(),
+            (90, 60)
+        );
+    }
+
+    fn sony_profile() -> crate::params::LensProfile {
+        let id = crate::lens::db()
+            .find_name("Sony E PZ 16-50mm f/3.5-5.6 OSS I/II")
+            .unwrap();
+        crate::params::LensProfile::new(id, 16.0, 1.534, 3.5)
+    }
+
+    fn only(
+        p: crate::params::LensProfile,
+        distortion: bool,
+        tca: bool,
+        vignetting: bool,
+    ) -> LensParams {
+        LensParams {
+            profile: Some(crate::params::LensProfile {
+                distortion,
+                tca,
+                vignetting,
+                ..p
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn vignetting_profile_flattens_lensfun_falloff() {
+        let p = sony_profile();
+        let l = crate::lens::db().lens(p.lens);
+        // f/10: about 2.5 stops darker in the corners.
+        let (v, scale) = (
+            l.vignetting_at(16.0, 10.0).unwrap(),
+            l.vignetting_scale(1.534),
+        );
+        let (w, h) = (300u32, 200u32);
+        let hd = (w as f64).hypot(h as f64) / 2.0;
+        // What the lens records of a uniform grey wall.
+        let shot = Rgb16Image::from_fn(w, h, |x, y| {
+            let r = (x as f64 + 0.5 - 150.0).hypot(y as f64 + 0.5 - 100.0) / hd;
+            image::Rgb([(30000.0 * v.eval(r * scale)) as u16; 3])
+        });
+        let corner = shot.get_pixel(0, 0)[0];
+        assert!(corner < 21000, "test falloff too weak: {corner}");
+        let p = crate::params::LensProfile {
+            aperture: 10.0,
+            ..p
+        };
+        let fixed = apply_lens_only(&shot, &only(p, false, false, true)).unwrap();
+        for px in fixed.pixels() {
+            assert!(px[0].abs_diff(30000) < 60, "{px:?}");
+        }
+        // Amount scales the correction in stops: 0 does nothing, 0.5 is
+        // half the stops.
+        let at = |amount: f32| {
+            let p = crate::params::LensProfile {
+                vignetting_amount: amount,
+                ..p
+            };
+            apply_lens_only(&shot, &only(p, false, false, true)).unwrap()
+        };
+        assert_eq!(at(0.0).get_pixel(0, 0)[0], corner);
+        let half = at(0.5).get_pixel(0, 0)[0] as f64;
+        let want = (corner as f64 * 30000.0).sqrt();
+        assert!((half - want).abs() < 30.0, "{half} vs {want}");
+    }
+
+    #[test]
+    fn manual_vignetting_brightens_corners() {
+        let img = Rgb16Image::from_pixel(40, 30, image::Rgb([10000; 3]));
+        let at = |v: f32| {
+            let l = LensParams {
+                vignetting: v,
+                ..Default::default()
+            };
+            apply_lens_only(&img, &l).unwrap()
+        };
+        let (bright, dark) = (at(1.0), at(-1.0));
+        // Centre untouched, corners about one stop up / down.
+        assert!(bright.get_pixel(20, 15)[0].abs_diff(10000) < 20);
+        let c = bright.get_pixel(0, 0)[0] as f64 / 10000.0;
+        assert!((1.8..2.0).contains(&c), "{c}");
+        let c = dark.get_pixel(39, 29)[0] as f64 / 10000.0;
+        assert!((0.5..0.56).contains(&c), "{c}");
+        // No geometric change, so no zoom: the size and the middle are kept.
+        assert_eq!(bright.dimensions(), (40, 30));
+    }
+
+    #[test]
+    fn fringe_corrections_scale_red_and_blue() {
+        let img = radial_img(400, 300);
+        // Manual: positive moves red outwards, i.e. samples it from nearer
+        // the centre. Blue untouched.
+        let l = LensParams {
+            ca_red: 1.0,
+            ..Default::default()
+        };
+        let out = apply_lens_only(&img, &l).unwrap();
+        let p = out.get_pixel(0, 0);
+        let ratio = p[0] as f64 / p[1] as f64;
+        assert!((ratio - (1.0 - MAX_CA)).abs() < 2e-4, "{ratio}");
+        assert_eq!(p[2], p[1]);
+        // Profile: red and blue are sampled at r·T(r), as lensfun corrects.
+        let prof = sony_profile();
+        let lens = crate::lens::db().lens(prof.lens);
+        let (t, rho) = (lens.tca_at(16.0).unwrap(), lens.hugin_scale(1.534));
+        let out = apply_lens_only(&img, &only(prof, false, true, false)).unwrap();
+        let hd = 250.0;
+        // Inside the frame: at the very edge, samples just outside are
+        // clamped to it.
+        for (x, y) in [(40u32, 30u32), (370, 150), (60, 270)] {
+            let px = out.get_pixel(x, y);
+            let r = (x as f64 + 0.5 - 200.0).hypot(y as f64 + 0.5 - 150.0) / hd;
+            let (red, blue) = (px[0] as f64 / px[1] as f64, px[2] as f64 / px[1] as f64);
+            assert!((red - t.red(r * rho)).abs() < 3e-4, "{x},{y}: red {red}");
+            assert!(
+                (blue - t.blue(r * rho)).abs() < 3e-4,
+                "{x},{y}: blue {blue}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_profile_is_finite_and_brightens_corners() {
+        let img = Rgb16Image::from_pixel(120, 80, image::Rgb([20000; 3]));
+        let l = only(sony_profile(), true, true, true);
+        let out = apply_lens_only(&img, &l).unwrap();
+        assert_eq!(out.dimensions(), (120, 80));
+        assert!(out.get_pixel(0, 0)[1] > 25000);
+        assert!(out.get_pixel(60, 40)[1].abs_diff(20000) < 100);
+        assert!(out.pixels().all(|p| p[1] >= 19900));
+    }
+
+    fn persp(vertical: f32, horizontal: f32, straighten: f32) -> Perspective {
+        Perspective {
+            vertical,
+            horizontal,
+            straighten,
+        }
+    }
+
+    /// Red = source x, green = source y (×100), for seeing where samples
+    /// came from (with sub-pixel precision).
+    fn coord_img100(w: u32, h: u32) -> Rgb16Image {
+        Rgb16Image::from_fn(w, h, |x, y| {
+            image::Rgb([(x * 100) as u16, (y * 100) as u16, 0])
+        })
+    }
+
+    #[test]
+    fn perspective_directions() {
+        let img = coord_img100(300, 200);
+        let none = LensParams::default();
+        let span =
+            |o: &Rgb16Image, y: u32| o.get_pixel(299, y)[0] as u32 - o.get_pixel(0, y)[0] as u32;
+        // Vertical > 0 widens the top: the top row covers less of the
+        // source than the bottom row.
+        let v = apply_lens(&img, &none, &persp(0.5, 0.0, 0.0)).unwrap();
+        assert!(
+            span(&v, 0) * 10 < span(&v, 199) * 9,
+            "{} {}",
+            span(&v, 0),
+            span(&v, 199)
+        );
+        let v = apply_lens(&img, &none, &persp(-0.5, 0.0, 0.0)).unwrap();
+        assert!(span(&v, 199) * 10 < span(&v, 0) * 9);
+        // Horizontal > 0 widens the right side.
+        let col =
+            |o: &Rgb16Image, x: u32| o.get_pixel(x, 199)[1] as u32 - o.get_pixel(x, 0)[1] as u32;
+        let hz = apply_lens(&img, &none, &persp(0.0, 0.5, 0.0)).unwrap();
+        assert!(col(&hz, 299) * 10 < col(&hz, 0) * 9);
+        // Straighten > 0 turns the picture clockwise: along the middle row,
+        // the right end shows what was higher up than the left end.
+        let r = apply_lens(&img, &none, &persp(0.0, 0.0, 5.0)).unwrap();
+        assert!(r.get_pixel(290, 100)[1] + 500 < r.get_pixel(10, 100)[1]);
+        // Hostile values do nothing (NaN) or are clamped.
+        assert!(apply_lens(&img, &none, &persp(f32::NAN, f32::NAN, f32::NAN)).is_none());
+        assert_eq!(
+            apply_lens(&img, &none, &persp(9.0, 0.0, 90.0)),
+            apply_lens(&img, &none, &persp(1.0, 0.0, 20.0))
+        );
+    }
+
+    #[test]
+    fn perspective_fills_the_frame() {
+        // A uniform image stays uniform: no borders pulled in from outside.
+        let img = Rgb16Image::from_pixel(61, 37, image::Rgb([1000, 20000, 65535]));
+        for p in [
+            persp(1.0, 0.0, 0.0),
+            persp(-1.0, 1.0, 0.0),
+            persp(0.0, 0.0, -20.0),
+            persp(0.7, -0.4, 12.0),
+        ] {
+            let mut l = lens(0.8);
+            l.profile = Some(crate::params::LensProfile {
+                vignetting: false,
+                ..sony_profile()
+            });
+            let out = apply_lens(&img, &l, &p).unwrap();
+            assert_eq!(out, img, "{p:?}");
+            // And every sample lands inside the source.
+            let warp = Warp::new(&l, &p).unwrap();
+            let (hx, hy) = (61.0 / 71.6, 37.0 / 71.6);
+            let s = warp.fill_scale(hx, hy);
+            for (x, y) in [(hx, hy), (-hx, hy), (0.0, -hy), (-hx, 0.0)] {
+                let (gx, gy) = warp.green(x * s, y * s).unwrap();
+                assert!(gx.abs() <= hx * 1.0001 && gy.abs() <= hy * 1.0001);
+            }
+        }
+    }
+
+    #[test]
+    fn render_applies_perspective_in_the_shown_orientation() {
+        let img = coord_img100(30, 20);
+        let edit = EditParams {
+            perspective: persp(0.6, 0.0, 3.0),
+            geometry: geo(1, true, [0.1, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        let oriented = apply_geometry(&img, &geo(1, true, [0.0; 4]));
+        let warped = apply_lens(&oriented, &edit.lens, &edit.perspective).unwrap();
+        let expect = apply_tone(
+            &apply_geometry(&warped, &geo(0, false, [0.1, 0.0, 0.0, 0.0])),
+            &edit.tone,
+        );
+        assert_eq!(render(&img, &edit, 0.0), expect);
     }
 
     #[test]
@@ -1670,8 +2117,9 @@ mod tests {
             geometry: geo(1, false, [0.1, 0.0, 0.0, 0.0]),
             ..Default::default()
         };
+        // Radial corrections commute with quarter turns and mirroring.
         let expect = apply_tone(
-            &apply_geometry(&apply_lens(&img, &edit.lens).unwrap(), &edit.geometry),
+            &apply_geometry(&apply_lens_only(&img, &edit.lens).unwrap(), &edit.geometry),
             &edit.tone,
         );
         assert_eq!(render(&img, &edit, 0.0), expect);

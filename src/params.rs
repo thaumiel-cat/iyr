@@ -308,6 +308,28 @@ pub const DISTORTION_RANGE: RangeInclusive<f32> = -1.0..=1.0;
 /// Valid range of [`LensProfile::crop`].
 pub const CROP_FACTOR_RANGE: RangeInclusive<f32> = 0.1..=20.0;
 
+/// Valid range of [`LensProfile::aperture`] (f-number).
+pub const APERTURE_RANGE: RangeInclusive<f32> = 0.5..=64.0;
+
+/// Valid range of [`LensProfile::vignetting_amount`].
+pub const VIGNETTING_AMOUNT_RANGE: RangeInclusive<f32> = 0.0..=2.0;
+
+/// Valid range of [`LensParams::vignetting`].
+pub const VIGNETTING_RANGE: RangeInclusive<f32> = -1.0..=1.0;
+
+/// Valid range of [`LensParams::ca_red`] and [`LensParams::ca_blue`].
+pub const CA_RANGE: RangeInclusive<f32> = -1.0..=1.0;
+
+/// Valid range of [`Perspective::vertical`] and [`Perspective::horizontal`].
+pub const PERSPECTIVE_RANGE: RangeInclusive<f32> = -1.0..=1.0;
+
+/// Valid range of [`Perspective::straighten`], degrees.
+pub const STRAIGHTEN_RANGE: RangeInclusive<f32> = -20.0..=20.0;
+
+fn yes() -> bool {
+    true
+}
+
 /// A lensfun profile applied to a photo. Saved by lens name, so a sidecar
 /// naming a lens this build doesn't know loads without a profile.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -317,15 +339,46 @@ pub struct LensProfile {
     pub focal: f32,
     /// Crop factor of the camera that took the photo.
     pub crop: f32,
+    /// Aperture (f-number) the photo was taken at, for vignetting.
+    pub aperture: f32,
+    /// Which of the profile's corrections to apply (each only does anything
+    /// if the lens has that kind of calibration).
+    pub distortion: bool,
+    pub tca: bool,
+    pub vignetting: bool,
+    /// Strength of the profile's vignetting correction, 0..2 (1 = as
+    /// calibrated), scaling the brightening in stops. Some calibrations
+    /// overcorrect for some cameras.
+    pub vignetting_amount: f32,
 }
 
+fn one() -> f32 {
+    1.0
+}
+
+fn unknown() -> f32 {
+    f32::NAN
+}
+
+/// Missing or null numbers are unknown (NaN), which sanitising replaces with
+/// the lens's defaults.
 #[derive(Serialize, Deserialize)]
 struct LensProfileRepr {
     lens: String,
-    #[serde(default, deserialize_with = "nullable_f32")]
+    #[serde(default = "unknown", deserialize_with = "nullable_f32")]
     focal: f32,
-    #[serde(default, deserialize_with = "nullable_f32")]
+    #[serde(default = "unknown", deserialize_with = "nullable_f32")]
     crop: f32,
+    #[serde(default = "unknown", deserialize_with = "nullable_f32")]
+    aperture: f32,
+    #[serde(default = "yes")]
+    distortion: bool,
+    #[serde(default = "yes")]
+    tca: bool,
+    #[serde(default = "yes")]
+    vignetting: bool,
+    #[serde(default = "one", deserialize_with = "nullable_f32")]
+    vignetting_amount: f32,
 }
 
 impl Serialize for LensProfile {
@@ -334,6 +387,11 @@ impl Serialize for LensProfile {
             lens: lens::db().lens(self.lens).label(),
             focal: self.focal,
             crop: self.crop,
+            aperture: self.aperture,
+            distortion: self.distortion,
+            tca: self.tca,
+            vignetting: self.vignetting,
+            vignetting_amount: self.vignetting_amount,
         }
         .serialize(s)
     }
@@ -347,24 +405,43 @@ fn lenient_profile<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LensProfile
             lens: lens::db().find_name(&r.lens)?,
             focal: r.focal,
             crop: r.crop,
+            aperture: r.aperture,
+            distortion: r.distortion,
+            tca: r.tca,
+            vignetting: r.vignetting,
+            vignetting_amount: r.vignetting_amount,
         })
     }))
 }
 
 impl LensProfile {
-    /// A profile for `lens` at `focal` mm on a camera with crop factor
-    /// `crop`; unknown (non-finite or out-of-range) values fall back to the
-    /// lens's shortest focal length and its calibration crop factor.
-    pub fn new(lens: LensId, focal: f32, crop: f32) -> Self {
-        Self { lens, focal, crop }.sanitized()
+    /// A profile for `lens` at `focal` mm and f/`aperture` on a camera with
+    /// crop factor `crop`, with every correction on. Unknown (non-finite or
+    /// out-of-range) values fall back to the lens's shortest focal length,
+    /// its calibration crop factor and its widest calibrated aperture.
+    pub fn new(lens: LensId, focal: f32, crop: f32, aperture: f32) -> Self {
+        Self {
+            lens,
+            focal,
+            crop,
+            aperture,
+            distortion: true,
+            tca: true,
+            vignetting: true,
+            vignetting_amount: 1.0,
+        }
+        .sanitized()
     }
 
     pub fn sanitized(self) -> Self {
         let l = lens::db().lens(self.lens);
         let (lo, hi) = l.focal_range();
+        let widest = l.vignetting_apertures().first().copied().unwrap_or(8.0);
         Self {
             focal: clamp_or(self.focal, &(lo..=hi), lo),
             crop: clamp_or(self.crop, &CROP_FACTOR_RANGE, l.crop),
+            aperture: clamp_or(self.aperture, &APERTURE_RANGE, widest),
+            vignetting_amount: clamp_or(self.vignetting_amount, &VIGNETTING_AMOUNT_RANGE, 1.0),
             ..self
         }
     }
@@ -372,7 +449,13 @@ impl LensProfile {
     pub fn validate(&self) -> Result<()> {
         let (lo, hi) = lens::db().lens(self.lens).focal_range();
         check_range("lens focal length", self.focal, &(lo..=hi))?;
-        check_range("crop factor", self.crop, &CROP_FACTOR_RANGE)
+        check_range("crop factor", self.crop, &CROP_FACTOR_RANGE)?;
+        check_range("aperture", self.aperture, &APERTURE_RANGE)?;
+        check_range(
+            "vignetting amount",
+            self.vignetting_amount,
+            &VIGNETTING_AMOUNT_RANGE,
+        )
     }
 }
 
@@ -393,6 +476,17 @@ pub struct LensParams {
     /// frame, so the size never changes.
     #[serde(deserialize_with = "nullable_f32")]
     pub distortion: f32,
+    /// Manual vignetting correction, -1..1, on top of the profile: positive
+    /// brightens the corners (up to one stop), negative darkens them.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub vignetting: f32,
+    /// Manual lateral chromatic aberration correction, -1..1, on top of the
+    /// profile: positive moves the red (or blue) channel outwards relative
+    /// to green, by up to 0.2% of the distance from the centre.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub ca_red: f32,
+    #[serde(deserialize_with = "nullable_f32")]
+    pub ca_blue: f32,
 }
 
 impl LensParams {
@@ -400,14 +494,86 @@ impl LensParams {
         Self {
             profile: self.profile.map(LensProfile::sanitized),
             distortion: clamp_or(self.distortion, &DISTORTION_RANGE, 0.0),
+            vignetting: clamp_or(self.vignetting, &VIGNETTING_RANGE, 0.0),
+            ca_red: clamp_or(self.ca_red, &CA_RANGE, 0.0),
+            ca_blue: clamp_or(self.ca_blue, &CA_RANGE, 0.0),
         }
+    }
+
+    /// These settings carried over to another photo, as when one photo's
+    /// lens correction is used for a whole film strip. `lens_name` is the
+    /// EXIF lens name of the photo they came from. The profile is kept if the
+    /// photo has the same EXIF lens name; otherwise the photo's own lens is
+    /// looked up, and without a match the profile is dropped (the manual
+    /// sliders still apply). Focal length, aperture and crop factor come
+    /// from the photo where it gives them; which corrections are on, the
+    /// vignetting amount and the manual sliders are kept.
+    pub fn for_photo(self, lens_name: &str, photo: &lens::PhotoLens) -> Self {
+        let profile = self.profile.and_then(|p| {
+            let id = if photo.lens_name == lens_name.trim() {
+                p.lens
+            } else {
+                lens::db().match_exif(&photo.lens_name, &photo.make)?
+            };
+            Some(
+                LensProfile {
+                    lens: id,
+                    focal: photo.focal.unwrap_or(p.focal),
+                    crop: photo.crop.unwrap_or(p.crop),
+                    aperture: photo.aperture.unwrap_or(p.aperture),
+                    ..p
+                }
+                .sanitized(),
+            )
+        });
+        Self { profile, ..self }
     }
 
     pub fn validate(&self) -> Result<()> {
         if let Some(p) = &self.profile {
             p.validate()?;
         }
-        check_range("distortion", self.distortion, &DISTORTION_RANGE)
+        check_range("distortion", self.distortion, &DISTORTION_RANGE)?;
+        check_range("vignetting", self.vignetting, &VIGNETTING_RANGE)?;
+        check_range("red fringe", self.ca_red, &CA_RANGE)?;
+        check_range("blue fringe", self.ca_blue, &CA_RANGE)
+    }
+}
+
+/// Perspective and straightening, in the orientation shown (after quarter
+/// turns and mirroring). The result is scaled to fill the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Perspective {
+    /// -1..1: positive widens the top (fixes lines converging upwards, as
+    /// from tilting the camera up at a building), negative the bottom.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub vertical: f32,
+    /// -1..1: positive widens the right side, negative the left.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub horizontal: f32,
+    /// Rotation in degrees, -20..20, positive clockwise.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub straighten: f32,
+}
+
+impl Perspective {
+    pub fn sanitized(self) -> Self {
+        Self {
+            vertical: clamp_or(self.vertical, &PERSPECTIVE_RANGE, 0.0),
+            horizontal: clamp_or(self.horizontal, &PERSPECTIVE_RANGE, 0.0),
+            straighten: clamp_or(self.straighten, &STRAIGHTEN_RANGE, 0.0),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        check_range("vertical perspective", self.vertical, &PERSPECTIVE_RANGE)?;
+        check_range(
+            "horizontal perspective",
+            self.horizontal,
+            &PERSPECTIVE_RANGE,
+        )?;
+        check_range("straighten", self.straighten, &STRAIGHTEN_RANGE)
     }
 }
 
@@ -417,6 +583,7 @@ pub struct EditParams {
     pub develop: DevelopParams,
     pub tone: ToneParams,
     pub lens: LensParams,
+    pub perspective: Perspective,
     pub geometry: Geometry,
 }
 
@@ -435,6 +602,7 @@ impl EditParams {
             develop: self.develop.sanitized(),
             tone: self.tone.sanitized(),
             lens: self.lens.sanitized(),
+            perspective: self.perspective.sanitized(),
             geometry: self.geometry.sanitized(),
         }
     }
@@ -444,6 +612,7 @@ impl EditParams {
         self.develop.validate()?;
         self.tone.validate()?;
         self.lens.validate()?;
+        self.perspective.validate()?;
         self.geometry.validate()
     }
 
@@ -817,7 +986,10 @@ mod tests {
             .find_name("Canon EF 16-35mm f/2.8L II USM")
             .unwrap();
         let mut p = EditParams::default();
-        p.lens.profile = Some(LensProfile::new(id, 24.0, 1.6));
+        p.lens.profile = Some(LensProfile {
+            tca: false,
+            ..LensProfile::new(id, 24.0, 1.6, 4.0)
+        });
         let s = serde_json::to_string(&p).unwrap();
         assert!(s.contains("Canon EF 16-35mm f/2.8L II USM"), "{s}");
         assert_eq!(serde_json::from_str::<EditParams>(&s).unwrap(), p);
@@ -839,6 +1011,144 @@ mod tests {
         let prof = p.sanitized().lens.profile.unwrap();
         assert_eq!((prof.focal, prof.crop), (35.0, 1.0));
         assert!(p.sanitized().validate().is_ok());
+        // Sidecars from before aperture and the toggles: every correction
+        // on, aperture the lens's widest calibrated one.
+        // Every correction on, as for a new profile.
+        assert!(prof.distortion && prof.tca && prof.vignetting);
+        let new = LensProfile::new(id, 24.0, 1.0, 4.0);
+        assert!(new.distortion && new.tca && new.vignetting);
+        assert_eq!(prof.vignetting_amount, 1.0);
+        // The amount round-trips, and null or out of range is sanitised.
+        let mut q = EditParams::default();
+        q.lens.profile = Some(LensProfile {
+            vignetting_amount: 0.45,
+            ..prof
+        });
+        let json = serde_json::to_string(&q).unwrap();
+        assert_eq!(serde_json::from_str::<EditParams>(&json).unwrap(), q);
+        let wild: EditParams = serde_json::from_str(&json.replace("0.45", "7")).unwrap();
+        assert!(wild.validate().is_err());
+        assert_eq!(
+            wild.sanitized().lens.profile.unwrap().vignetting_amount,
+            2.0
+        );
+        let null: EditParams = serde_json::from_str(&json.replace("0.45", "null")).unwrap();
+        assert_eq!(
+            null.sanitized().lens.profile.unwrap().vignetting_amount,
+            1.0
+        );
+        let widest = lens::db().lens(id).vignetting_apertures()[0];
+        assert_eq!(prof.aperture, widest);
+    }
+
+    #[test]
+    fn lens_settings_for_another_photo() {
+        let db = lens::db();
+        let sony = db
+            .find_name("Sony E PZ 16-50mm f/3.5-5.6 OSS I/II")
+            .unwrap();
+        let template = LensParams {
+            profile: Some(LensProfile {
+                vignetting_amount: 0.45,
+                tca: false,
+                ..LensProfile::new(sony, 16.0, 1.534, 3.5)
+            }),
+            distortion: 0.1,
+            vignetting: -0.2,
+            ..Default::default()
+        };
+        let exif = "E PZ 16-50mm F3.5-5.6 OSS";
+        let photo = |lens: &str, focal, aperture| lens::PhotoLens {
+            focal,
+            crop: Some(1.534),
+            aperture,
+            lens_name: lens.into(),
+            make: "Sony".into(),
+            ..Default::default()
+        };
+        // Same lens: its focal length and aperture, everything else kept.
+        let l = template.for_photo(exif, &photo(exif, Some(35.0), Some(8.0)));
+        let p = l.profile.unwrap();
+        assert_eq!((p.lens, p.focal, p.aperture), (sony, 35.0, 8.0));
+        assert_eq!(
+            (p.tca, p.vignetting, p.vignetting_amount),
+            (false, true, 0.45)
+        );
+        assert_eq!((l.distortion, l.vignetting), (0.1, -0.2));
+        // What the photo doesn't say comes from the template.
+        let p = template
+            .for_photo(exif, &photo(exif, None, None))
+            .profile
+            .unwrap();
+        assert_eq!((p.focal, p.aperture), (16.0, 3.5));
+        // Another lens in the database: that lens's profile.
+        let other = "FE 28-70mm F3.5-5.6 OSS";
+        let p = template
+            .for_photo(exif, &photo(other, Some(50.0), Some(5.6)))
+            .profile
+            .unwrap();
+        assert!(
+            db.lens(p.lens).label().contains("28-70"),
+            "{}",
+            db.lens(p.lens).label()
+        );
+        assert_eq!((p.focal, p.vignetting_amount), (50.0, 0.45));
+        // An unknown lens: no profile, the manual sliders still apply.
+        let l = template.for_photo(exif, &photo("Mystery 12mm", Some(12.0), None));
+        assert_eq!((l.profile, l.distortion), (None, 0.1));
+        // No profile stays no profile.
+        let none = LensParams {
+            profile: None,
+            ..template
+        };
+        assert_eq!(none.for_photo(exif, &photo(exif, Some(20.0), None)), none);
+    }
+
+    #[test]
+    fn new_lens_and_perspective_settings() {
+        for (v, ok) in [(0.5, true), (1.0, true), (1.5, false), (f32::NAN, false)] {
+            let l = LensParams {
+                vignetting: v,
+                ca_red: v,
+                ca_blue: -v,
+                ..Default::default()
+            };
+            assert_eq!(l.validate().is_ok(), ok, "{v}");
+            let p = Perspective {
+                vertical: v,
+                horizontal: -v,
+                straighten: v * 20.0,
+            };
+            assert_eq!(p.validate().is_ok(), ok, "{v}");
+            assert!(l.sanitized().validate().is_ok() && p.sanitized().validate().is_ok());
+        }
+        let p = Perspective {
+            straighten: 45.0,
+            ..Default::default()
+        };
+        assert_eq!(p.sanitized().straighten, 20.0);
+        // Round trip, and old sidecars without them load as zero.
+        let e = EditParams {
+            lens: LensParams {
+                vignetting: 0.3,
+                ca_red: -0.2,
+                ca_blue: 0.1,
+                ..Default::default()
+            },
+            perspective: Perspective {
+                vertical: 0.4,
+                horizontal: -0.1,
+                straighten: 2.5,
+            },
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<EditParams>(&s).unwrap(), e);
+        let old: EditParams = serde_json::from_str(r#"{"lens":{"distortion":0.1}}"#).unwrap();
+        assert_eq!(
+            (old.lens.vignetting, old.perspective),
+            (0.0, Perspective::default())
+        );
     }
 
     #[test]
@@ -892,6 +1202,14 @@ mod tests {
                 lens: LensParams {
                     profile: None,
                     distortion: v,
+                    vignetting: v,
+                    ca_red: v,
+                    ca_blue: v,
+                },
+                perspective: Perspective {
+                    vertical: v,
+                    horizontal: v,
+                    straighten: v * 10.0,
                 },
                 geometry: Geometry {
                     rotate: v.abs().min(255.0) as u8,

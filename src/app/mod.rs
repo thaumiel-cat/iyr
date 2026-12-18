@@ -97,6 +97,10 @@ pub struct ExportState {
     pub open: bool,
     /// Export every image on the film strip rather than just the current one.
     pub whole_strip: bool,
+    /// When exporting the strip, use the current image's lens correction
+    /// for every image (adapted to each one's lens, focal length and
+    /// aperture).
+    pub lens_for_all: bool,
     pub overwrite: bool,
     pub running: bool,
     pub progress: (usize, usize),
@@ -219,6 +223,7 @@ impl IyrApp {
             export: ExportState {
                 open: false,
                 whole_strip: false,
+                lens_for_all: true,
                 overwrite: false,
                 running: false,
                 progress: (0, 0),
@@ -474,10 +479,28 @@ impl IyrApp {
                 opts: self.config.export,
                 out_dir,
                 overwrite: self.export.overwrite,
+                lens_for_all: self.lens_template(),
             },
             self.msgs_tx.clone(),
             ctx.clone(),
         );
+    }
+
+    /// The current image's lens correction, if the strip export should use
+    /// it for every image.
+    fn lens_template(&self) -> Option<worker::LensTemplate> {
+        if !(self.export.whole_strip && self.export.lens_for_all) {
+            return None;
+        }
+        Some(worker::LensTemplate {
+            lens: self.edit.lens,
+            lens_name: self
+                .meta
+                .as_ref()
+                .map(|m| m.lens.clone())
+                .unwrap_or_default(),
+            source: self.current_path()?.to_path_buf(),
+        })
     }
 
     /// What an export would write: every image on the film strip with its

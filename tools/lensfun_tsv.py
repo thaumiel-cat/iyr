@@ -4,8 +4,11 @@ that iyr embeds (see src/lens.rs for the format).
 
 Usage: python3 -I tools/lensfun_tsv.py <lensfun checkout>/data/db > data/lensfun.tsv
 
-Only what distortion correction needs is kept: rectilinear lenses that have
-at least one distortion calibration, and every camera's crop factor.
+Kept: every camera's crop factor, and rectilinear lenses with at least one
+distortion, TCA (lateral chromatic aberration) or vignetting calibration. Per
+lens: the first distortion and TCA calibration at each focal length, and for
+vignetting the one at the longest subject distance for each focal length and
+aperture (iyr assumes a distant subject, as raw files rarely say).
 """
 
 import sys
@@ -63,7 +66,7 @@ def main(db):
             crop = lens.findtext("cropfactor")
             if not crop:
                 continue
-            by_focal = {}
+            dist, tca, vig = {}, {}, {}
             for d in lens.iter("distortion"):
                 if "focal" not in d.attrib:
                     continue
@@ -78,10 +81,33 @@ def main(db):
                     terms = f"5:{get('k1'):g},{get('k2'):g}"
                 else:
                     continue
-                by_focal.setdefault(focal, terms)
-            if not by_focal:
+                dist.setdefault(focal, terms)
+            for t in lens.iter("tca"):
+                if "focal" not in t.attrib:
+                    continue
+                get = lambda k, dflt="0": float(t.attrib.get(k, dflt))
+                model = t.attrib.get("model")
+                if model == "poly3":
+                    v = [get("vr", "1"), get("vb", "1"), get("cr"), get("cb"), get("br"), get("bb")]
+                elif model == "linear":
+                    v = [get("kr", "1"), get("kb", "1"), 0, 0, 0, 0]
+                else:
+                    continue
+                tca.setdefault(float(t.attrib["focal"]), ",".join(f"{x:.7g}" for x in v))
+            for v in lens.iter("vignetting"):
+                a = v.attrib
+                if a.get("model") != "pa" or not all(k in a for k in ("focal", "aperture")):
+                    continue
+                key = (float(a["focal"]), float(a["aperture"]))
+                distance = float(a.get("distance", "1000"))
+                terms = ",".join(f"{float(a.get(k, '0')):.6g}" for k in ("k1", "k2", "k3"))
+                if key not in vig or distance > vig[key][0]:
+                    vig[key] = (distance, terms)
+            if not (dist or tca or vig):
                 continue
-            cal = ";".join(f"{f:g}={t}" for f, t in sorted(by_focal.items()))
+            cal = ";".join(f"{f:g}={t}" for f, t in sorted(dist.items()))
+            tca_s = ";".join(f"{f:g}={t}" for f, t in sorted(tca.items()))
+            vig_s = ";".join(f"{f:g}@{ap:g}={t}" for (f, ap), (_, t) in sorted(vig.items()))
             lenses.add(
                 (
                     clean(text(lens, "maker")),
@@ -90,6 +116,8 @@ def main(db):
                     f"{float(crop):g}",
                     f"{aspect(lens.findtext('aspect-ratio', '').strip()):.4g}",
                     cal,
+                    tca_s,
+                    vig_s,
                 )
             )
     out = sys.stdout

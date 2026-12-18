@@ -325,6 +325,18 @@ pub struct ExportJob {
     pub opts: ExportOptions,
     pub out_dir: PathBuf,
     pub overwrite: bool,
+    /// Lens correction to use for every item instead of its own.
+    pub lens_for_all: Option<LensTemplate>,
+}
+
+/// One photo's lens correction, to carry over to others (see
+/// [`crate::params::LensParams::for_photo`]).
+pub struct LensTemplate {
+    pub lens: crate::params::LensParams,
+    /// EXIF lens name of the photo it came from.
+    pub lens_name: String,
+    /// That photo, which keeps its settings exactly.
+    pub source: PathBuf,
 }
 
 pub fn spawn_export(job: ExportJob, tx: Sender<Msg>, ctx: egui::Context) {
@@ -399,8 +411,18 @@ fn export_one(
         );
     }
     export::ensure_writable(target, job.overwrite)?;
-    let (img, meta) = pipeline::process_full(path, edit)?;
-    export::write_image(&img, &job.opts, Some(&meta), target)
+    let d = pipeline::decode(path, &edit.develop, false)?;
+    let edit = match &job.lens_for_all {
+        Some(t) if t.source != path => EditParams {
+            lens: t
+                .lens
+                .for_photo(&t.lens_name, &crate::lens::PhotoLens::from_meta(&d.meta)),
+            ..*edit
+        },
+        _ => *edit,
+    };
+    let img = pipeline::render(&d.linear, &edit, d.baseline_ev);
+    export::write_image(&img, &job.opts, Some(&d.meta), target)
 }
 
 #[cfg(test)]
@@ -536,6 +558,7 @@ mod tests {
                 opts: png_opts(),
                 out_dir: out_dir.to_path_buf(),
                 overwrite,
+                lens_for_all: None,
             },
             tx,
             ctx(),
@@ -618,6 +641,66 @@ mod tests {
         );
         assert_eq!(image::open(out.path().join("a.png")).unwrap().width(), 30);
         assert_eq!(image::open(out.path().join("c.png")).unwrap().width(), 10);
+    }
+
+    #[test]
+    fn export_lens_for_all() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let flat = |name: &str| {
+            let p = src.path().join(name);
+            RgbImage::from_pixel(40, 30, Rgb([60, 60, 60]))
+                .save(&p)
+                .unwrap();
+            p
+        };
+        let (a, b, c) = (flat("a.png"), flat("b.png"), flat("c.png"));
+        // `b` has its own edit: a quarter turn, which it keeps.
+        let mut turned = EditParams::default();
+        turned.geometry.rotate = 1;
+        let template = LensTemplate {
+            lens: crate::params::LensParams {
+                vignetting: 1.0,
+                ..Default::default()
+            },
+            lens_name: String::new(),
+            source: a.clone(),
+        };
+        let (tx, rx) = channel();
+        spawn_export(
+            ExportJob {
+                items: vec![
+                    (a, EditParams::default()),
+                    (b, turned),
+                    (c, EditParams::default()),
+                ],
+                opts: png_opts(),
+                out_dir: out.path().to_path_buf(),
+                overwrite: false,
+                lens_for_all: Some(template),
+            },
+            tx,
+            ctx(),
+        );
+        let (_, (ok, _, msg)) = export_msgs(&rx);
+        assert_eq!(ok, 3, "{msg}");
+        let corner = |n: &str| image::open(out.path().join(n)).unwrap().to_rgb8()[(0, 0)][0];
+        let centre = |n: &str| {
+            let i = image::open(out.path().join(n)).unwrap().to_rgb8();
+            i[(i.width() / 2, i.height() / 2)][0]
+        };
+        // The source image keeps its own (here: no) lens correction.
+        assert_eq!(corner("a.png"), centre("a.png"));
+        // The others get the brighter corners, and keep their own edits.
+        for n in ["b.png", "c.png"] {
+            assert!(
+                corner(n) > centre(n) + 10,
+                "{n}: {} vs {}",
+                corner(n),
+                centre(n)
+            );
+        }
+        assert_eq!(image::open(out.path().join("b.png")).unwrap().width(), 30);
     }
 
     #[test]
