@@ -14,6 +14,8 @@ TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),target)
 
 BIN := $(TARGET_DIR)/release/iyr
 DESKTOP := $(DESTDIR)$(DATADIR)/applications/iyr.desktop
+ICONDIR := $(DESTDIR)$(DATADIR)/icons/hicolor
+ICON := $(ICONDIR)/scalable/apps/iyr.svg
 
 .PHONY: all build install uninstall test check
 
@@ -27,12 +29,15 @@ install: build
 	mkdir -p "$(dir $(DESKTOP))"
 	sed "s|@BINDIR@|$(BINDIR)|g" packaging/iyr.desktop.in > "$(DESKTOP)"
 	chmod 644 "$(DESKTOP)"
+	install -Dm644 packaging/iyr.svg "$(ICON)"
+	-@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$(ICONDIR)" || true
 	-@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$(dir $(DESKTOP))" || true
 	@echo "Installed $(DESTDIR)$(BINDIR)/iyr"
 	@case ":$$PATH:" in *":$(BINDIR):"*) ;; *) echo "Note: $(BINDIR) is not on your PATH." ;; esac
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/iyr" "$(DESKTOP)"
+	rm -f "$(DESTDIR)$(BINDIR)/iyr" "$(DESKTOP)" "$(ICON)"
+	-@command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$(ICONDIR)" || true
 	-@command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$(dir $(DESKTOP))" || true
 
 test:

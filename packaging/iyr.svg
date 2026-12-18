@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- iyr app icon: the word ʿîr (𐡏𐡉𐡓, ayin-yodh-resh) in Imperial Aramaic
+     script, written right to left in dark ink on papyrus. Drawn by hand. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="papyrus" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ecdcb0"/>
+      <stop offset="1" stop-color="#cfb27a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#papyrus)"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="none"
+        stroke="#8a6a3c" stroke-opacity="0.45" stroke-width="4"/>
+  <g fill="none" stroke="#2a1d12" stroke-width="14"
+     stroke-linecap="round" stroke-linejoin="round">
+    <!-- resh 𐡓 (left): small head, long stem -->
+    <path d="M52 104 L70 80 Q86 76 100 84"/>
+    <path d="M100 84 Q98 140 84 194"/>
+    <!-- yodh 𐡉 (middle): small hook, sits high -->
+    <path d="M114 86 Q132 72 150 84 L122 136 Q138 128 154 140"/>
+    <!-- ayin 𐡏 (right): open on top, tail down to the left -->
+    <path d="M164 84 Q172 112 188 122"/>
+    <path d="M212 80 Q204 108 188 122 Q178 138 166 156"/>
+  </g>
+</svg>
