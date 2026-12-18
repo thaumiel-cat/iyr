@@ -6,8 +6,10 @@ use egui::{Color32, RichText, Sense, Slider, Vec2};
 
 use super::IyrApp;
 use crate::export::Format;
+use crate::lens::{self, LensId};
 use crate::params::{
-    Demosaic, DevelopParams, EditParams, Geometry, Highlights, ToneParams, WhiteBalance,
+    Demosaic, DevelopParams, EditParams, Geometry, Highlights, LensParams, LensProfile, ToneParams,
+    WhiteBalance,
 };
 use crate::pipeline::{PLAIN_EXTENSIONS, RAW_EXTENSIONS};
 
@@ -302,6 +304,9 @@ fn info(app: &IyrApp, ui: &mut egui::Ui) {
 fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
     let is_raw = app.current_path().is_some_and(crate::pipeline::is_raw);
     let auto_ev = app.auto_ev;
+    let photo = app.meta.as_ref().map(PhotoLens::from_meta);
+    let suggestion = lens_suggestion(app);
+    let lens_query = &mut app.lens_query;
     let e = &mut app.edit;
 
     if is_raw {
@@ -420,6 +425,20 @@ fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
     let mut reset = false;
     section(
         ui,
+        "Lens correction",
+        true,
+        || reset = true,
+        |ui| {
+            lens_controls(ui, &mut e.lens, lens_query, suggestion, photo.as_ref());
+        },
+    );
+    if reset {
+        e.lens = Default::default();
+    }
+
+    let mut reset = false;
+    section(
+        ui,
         "Crop & rotate",
         false,
         || reset = true,
@@ -469,8 +488,191 @@ fn edit_controls(app: &mut IyrApp, ui: &mut egui::Ui) {
                 geometry: app.edit.geometry,
                 ..c
             };
+            // A pasted lens profile keeps its lens but takes this photo's
+            // focal length and camera.
+            if let (Some(p), Some(photo)) = (
+                &mut app.edit.lens.profile,
+                app.meta.as_ref().map(PhotoLens::from_meta),
+            ) {
+                *p = photo.profile(p.lens);
+            }
         }
     });
+}
+
+/// What the current photo says about its lens and camera.
+struct PhotoLens {
+    focal: Option<f32>,
+    crop: Option<f32>,
+    camera: String,
+}
+
+impl PhotoLens {
+    fn from_meta(m: &crate::metadata::RawMetadata) -> Self {
+        let focal = (m.focal_length.is_finite() && m.focal_length > 0.0).then_some(m.focal_length);
+        let crop = lens::db().camera_crop(&m.make, &m.model).or_else(|| {
+            focal
+                .filter(|_| m.focal_length_35mm > 0)
+                .map(|f| m.focal_length_35mm as f32 / f)
+        });
+        let camera = format!("{} {}", m.make, m.model).trim().to_string();
+        Self {
+            focal,
+            crop,
+            camera,
+        }
+    }
+
+    /// A profile for `lens` at this photo's focal length and crop factor
+    /// (falling back to the lens's own where the photo doesn't say).
+    fn profile(&self, lens: LensId) -> LensProfile {
+        LensProfile::new(
+            lens,
+            self.focal.unwrap_or(f32::NAN),
+            self.crop.unwrap_or(f32::NAN),
+        )
+    }
+}
+
+/// The lens the current photo's EXIF names, if it is in the database.
+fn lens_suggestion(app: &mut IyrApp) -> Option<LensId> {
+    let m = app.meta.as_ref()?;
+    match &app.lens_suggestion {
+        Some((name, id)) if *name == m.lens => *id,
+        _ => {
+            let id = lens::db().match_exif(&m.lens, &m.make);
+            app.lens_suggestion = Some((m.lens.clone(), id));
+            id
+        }
+    }
+}
+
+fn lens_controls(
+    ui: &mut egui::Ui,
+    l: &mut LensParams,
+    query: &mut String,
+    suggestion: Option<LensId>,
+    photo: Option<&PhotoLens>,
+) {
+    let db = lens::db();
+    let choose = |id: LensId| match photo {
+        Some(p) => p.profile(id),
+        None => LensProfile::new(id, f32::NAN, f32::NAN),
+    };
+
+    match &mut l.profile {
+        Some(p) => {
+            let lens = db.lens(p.lens);
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(lens.label()).strong()).wrap())
+                    .on_hover_text(format!("Mount: {}", lens.mount));
+            });
+            let (lo, hi) = lens.focal_range();
+            if hi > lo {
+                ui.add(
+                    Slider::new(&mut p.focal, lo..=hi)
+                        .text("Focal length")
+                        .suffix(" mm")
+                        .max_decimals(1),
+                )
+                .on_hover_text("The focal length the photo was taken at");
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut p.crop)
+                        .range(crate::params::CROP_FACTOR_RANGE)
+                        .speed(0.01)
+                        .max_decimals(3)
+                        .prefix("×"),
+                )
+                .on_hover_text(
+                    "Crop factor of the camera: 1 for full frame, ~1.5 for APS-C, \
+                     2 for Micro Four Thirds",
+                );
+                ui.label("Camera crop factor");
+                if let Some(photo) = photo
+                    && let Some(c) = photo.crop
+                    && (c - p.crop).abs() > 1e-3
+                    && ui
+                        .small_button("From photo")
+                        .on_hover_text(format!("{c:.3} for {}", photo.camera))
+                        .clicked()
+                {
+                    p.crop = c;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Remove profile").clicked() {
+                    l.profile = None;
+                }
+            });
+        }
+        None => {
+            if let Some(id) = suggestion {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Photo's lens:");
+                    if ui
+                        .button(db.lens(id).label())
+                        .on_hover_text("Apply this lens's profile")
+                        .clicked()
+                    {
+                        l.profile = Some(choose(id));
+                    }
+                });
+            }
+        }
+    }
+
+    ui.add(
+        egui::TextEdit::singleline(query)
+            .hint_text(format!("Search {} lenses…", db.len()))
+            .desired_width(f32::INFINITY),
+    );
+    if !query.trim().is_empty() {
+        let hits = db.search(query, 60);
+        if hits.is_empty() {
+            ui.weak("No lens found. Try fewer words, e.g. \"sigma 35\".");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("lens_hits")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                for id in hits {
+                    let lens = db.lens(id);
+                    let selected = l.profile.is_some_and(|p| p.lens == id);
+                    if ui
+                        .selectable_label(selected, lens.label())
+                        .on_hover_text(format!("Mount: {}", lens.mount))
+                        .clicked()
+                    {
+                        l.profile = Some(choose(id));
+                        query.clear();
+                    }
+                }
+            });
+    }
+
+    ui.add_space(4.0);
+    let r = ui
+        .add(
+            Slider::new(&mut l.distortion, crate::params::DISTORTION_RANGE)
+                .text(if l.profile.is_some() {
+                    "Fine-tune"
+                } else {
+                    "Distortion"
+                })
+                .custom_formatter(|v, _| format!("{:+.0}", v * 100.0)),
+        )
+        .on_hover_text(
+            "Straightens curved lines near the edges.\n\
+             Right: fixes barrel distortion (lines bow outwards, wide angles).\n\
+             Left: fixes pincushion (lines bow inwards, telephotos).\n\
+             The image is zoomed slightly to fill the frame. Double-click to reset.",
+        );
+    if r.double_clicked() {
+        l.distortion = 0.0;
+    }
+    ui.weak("Lens profiles from lensfun (CC BY-SA 3.0)");
 }
 
 pub fn export_window(app: &mut IyrApp, ctx: &egui::Context) {

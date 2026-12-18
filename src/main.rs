@@ -2,6 +2,7 @@ mod app;
 mod cli;
 mod estimate;
 mod export;
+mod lens;
 mod libraw;
 mod metadata;
 mod params;

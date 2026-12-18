@@ -151,6 +151,10 @@ pub struct IyrApp {
     corrupt_sidecar: bool,
     last_change: Instant,
     pub clipboard: Option<EditParams>,
+    /// Text in the lens search box.
+    pub lens_query: String,
+    /// Lens matched from the current photo's EXIF lens name (cached by name).
+    pub lens_suggestion: Option<(String, Option<crate::lens::LensId>)>,
 
     pub texture: Option<TextureHandle>,
     pub showing_embedded: bool,
@@ -199,6 +203,8 @@ impl IyrApp {
             corrupt_sidecar: false,
             last_change: Instant::now(),
             clipboard: None,
+            lens_query: String::new(),
+            lens_suggestion: None,
             texture: None,
             showing_embedded: false,
             histogram: None,

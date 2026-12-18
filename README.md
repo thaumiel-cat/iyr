@@ -4,7 +4,7 @@ A lightweight raw photo viewer, editor and transcoder: a small darktable-style t
 
 - **View** camera raws (CR2/CR3, NEF, ARW, RAF, ORF, RW2, DNG and the rest of LibRaw's list) and ordinary JPEG/PNG/TIFF/WebP files.
 - **Inspect** camera, lens, exposure, date, sensor size, as-shot white balance and an RGB histogram with clipping warnings.
-- **Edit**: white balance mode, demosaic algorithm, highlight recovery, noise reduction, exposure (with Auto), contrast, highlights, shadows, blacks, temperature, tint, saturation, vibrance, rotate, mirror and crop.
+- **Edit**: white balance mode, demosaic algorithm, highlight recovery, noise reduction, exposure (with Auto), contrast, highlights, shadows, blacks, temperature, tint, saturation, vibrance, lens distortion correction (search 1,500 lens profiles or match the photo's lens), rotate, mirror and crop.
 - **Export** to JPEG, PNG (8/16-bit), TIFF (8/16-bit), WebP (lossless) and AVIF, with optional resizing and camera EXIF copied over.
 - **Batch convert** from the command line.
 
@@ -76,7 +76,9 @@ You can also drag a file or folder onto the window.
 | Ctrl+E | export |
 | Ctrl+S | save edits now (they also autosave) |
 
-Double-click any slider to reset it. **Copy / Paste settings** applies one image's look to another (crop excluded). Remove images you don't want from the film strip with its ✕ button, by right-clicking, or with Delete; **Restore** brings them back. Nothing is deleted from disk.
+**Lens correction** removes barrel and pincushion distortion. If the photo's lens is in the database, it is offered as **Photo's lens**; otherwise type part of its name (e.g. `sony 16-50`) in the search box. The focal length and camera crop factor are read from the photo and can be adjusted. The **Distortion** slider fixes lenses without a profile, or fine-tunes one. The image is zoomed slightly so no blank corners appear.
+
+Double-click any slider to reset it. **Copy / Paste settings** applies one image's look to another (crop excluded; a pasted lens profile takes the target photo's focal length). Remove images you don't want from the film strip with its ✕ button, by right-clicking, or with Delete; **Restore** brings them back. Nothing is deleted from disk.
 
 From the export window you can export the current image or every image on the film strip, each with its own saved edits. The window shows an estimated size per image and in total. A few images are rendered small and encoded with your settings, then corrected against one image developed at full size. Type a **Target** size (in total or per image) and press **Fit** to get the highest quality that fits. If lowering quality isn't enough, the images are made smaller.
 
@@ -98,5 +100,9 @@ iyr convert raw/ -t avif --avif-speed 4 -o out/
 ## How it works
 
 1. **Develop** (`src/libraw`): LibRaw demosaics into linear 16-bit RGB with sRGB primaries. White balance, demosaic, highlight mode and denoise are applied here. Results are cached, so tone sliders don't re-decode.
-2. **Edit** (`src/pipeline.rs`): rotate, mirror and crop, then tone and colour in linear light. Raws get a +0.7 EV baseline (darktable does the same), and the result is encoded to sRGB.
+2. **Edit** (`src/pipeline.rs`): lens distortion correction (a radial warp from a lensfun profile, `src/lens.rs`, scaled to fill the frame), rotate, mirror and crop, then tone and colour in linear light. Raws get a +0.7 EV baseline (darktable does the same), and the result is encoded to sRGB.
 3. **Export** (`src/export.rs`): the image is encoded with the `image` crate, and EXIF is written with `little_exif`.
+
+## Lens data
+
+Lens profiles come from the [lensfun](https://github.com/lensfun/lensfun) database, © the lensfun contributors, under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). The converted table in `data/lensfun.tsv` is shared under the same license; see `data/LENSFUN.md` for how it was made and how to update it.

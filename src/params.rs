@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::lens::{self, LensId};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum WhiteBalance {
     #[default]
@@ -300,11 +302,121 @@ impl Geometry {
     }
 }
 
+/// Valid range of [`LensParams::distortion`].
+pub const DISTORTION_RANGE: RangeInclusive<f32> = -1.0..=1.0;
+
+/// Valid range of [`LensProfile::crop`].
+pub const CROP_FACTOR_RANGE: RangeInclusive<f32> = 0.1..=20.0;
+
+/// A lensfun profile applied to a photo. Saved by lens name, so a sidecar
+/// naming a lens this build doesn't know loads without a profile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LensProfile {
+    pub lens: LensId,
+    /// Focal length the photo was taken at, mm. Within the lens's range.
+    pub focal: f32,
+    /// Crop factor of the camera that took the photo.
+    pub crop: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LensProfileRepr {
+    lens: String,
+    #[serde(default, deserialize_with = "nullable_f32")]
+    focal: f32,
+    #[serde(default, deserialize_with = "nullable_f32")]
+    crop: f32,
+}
+
+impl Serialize for LensProfile {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        LensProfileRepr {
+            lens: lens::db().lens(self.lens).label(),
+            focal: self.focal,
+            crop: self.crop,
+        }
+        .serialize(s)
+    }
+}
+
+/// An unknown lens name gives `None` rather than an error.
+fn lenient_profile<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LensProfile>, D::Error> {
+    let repr = Option::<LensProfileRepr>::deserialize(d)?;
+    Ok(repr.and_then(|r| {
+        Some(LensProfile {
+            lens: lens::db().find_name(&r.lens)?,
+            focal: r.focal,
+            crop: r.crop,
+        })
+    }))
+}
+
+impl LensProfile {
+    /// A profile for `lens` at `focal` mm on a camera with crop factor
+    /// `crop`; unknown (non-finite or out-of-range) values fall back to the
+    /// lens's shortest focal length and its calibration crop factor.
+    pub fn new(lens: LensId, focal: f32, crop: f32) -> Self {
+        Self { lens, focal, crop }.sanitized()
+    }
+
+    pub fn sanitized(self) -> Self {
+        let l = lens::db().lens(self.lens);
+        let (lo, hi) = l.focal_range();
+        Self {
+            focal: clamp_or(self.focal, &(lo..=hi), lo),
+            crop: clamp_or(self.crop, &CROP_FACTOR_RANGE, l.crop),
+            ..self
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let (lo, hi) = lens::db().lens(self.lens).focal_range();
+        check_range("lens focal length", self.focal, &(lo..=hi))?;
+        check_range("crop factor", self.crop, &CROP_FACTOR_RANGE)
+    }
+}
+
+/// Lens corrections, applied before rotation and crop.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LensParams {
+    /// Lensfun distortion profile, if one was chosen.
+    #[serde(
+        deserialize_with = "lenient_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<LensProfile>,
+    /// Manual radial distortion correction, -1..1, on top of the profile.
+    /// Positive straightens barrel distortion (lines bowing outwards, typical
+    /// of wide angles), negative straightens pincushion (lines bowing
+    /// inwards, typical of telephotos). The result is scaled to fill the
+    /// frame, so the size never changes.
+    #[serde(deserialize_with = "nullable_f32")]
+    pub distortion: f32,
+}
+
+impl LensParams {
+    pub fn sanitized(self) -> Self {
+        Self {
+            profile: self.profile.map(LensProfile::sanitized),
+            distortion: clamp_or(self.distortion, &DISTORTION_RANGE, 0.0),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(p) = &self.profile {
+            p.validate()?;
+        }
+        check_range("distortion", self.distortion, &DISTORTION_RANGE)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct EditParams {
     pub develop: DevelopParams,
     pub tone: ToneParams,
+    pub lens: LensParams,
     pub geometry: Geometry,
 }
 
@@ -322,6 +434,7 @@ impl EditParams {
         Self {
             develop: self.develop.sanitized(),
             tone: self.tone.sanitized(),
+            lens: self.lens.sanitized(),
             geometry: self.geometry.sanitized(),
         }
     }
@@ -330,6 +443,7 @@ impl EditParams {
     pub fn validate(&self) -> Result<()> {
         self.develop.validate()?;
         self.tone.validate()?;
+        self.lens.validate()?;
         self.geometry.validate()
     }
 
@@ -395,6 +509,7 @@ mod tests {
         p.tone.exposure = 1.25;
         p.develop.white_balance = WhiteBalance::Auto;
         p.geometry.crop = [0.1, 0.0, 0.05, 0.2];
+        p.lens.distortion = -0.35;
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<EditParams>(&s).unwrap(), p);
     }
@@ -682,6 +797,51 @@ mod tests {
     }
 
     #[test]
+    fn lens_sanitize_and_validate() {
+        for (v, want) in [(0.5, 0.5), (3.0, 1.0), (-7.0, -1.0), (f32::NAN, 0.0)] {
+            let l = LensParams {
+                distortion: v,
+                ..Default::default()
+            };
+            assert_eq!(l.validate().is_ok(), (-1.0..=1.0).contains(&v));
+            assert_eq!(l.sanitized().distortion, want);
+        }
+        // Old sidecars without "lens" still load; null becomes the default.
+        let p: EditParams = serde_json::from_str(r#"{"lens":{"distortion":null}}"#).unwrap();
+        assert_eq!(p.sanitized(), EditParams::default());
+    }
+
+    #[test]
+    fn lens_profile_sidecar() {
+        let id = lens::db()
+            .find_name("Canon EF 16-35mm f/2.8L II USM")
+            .unwrap();
+        let mut p = EditParams::default();
+        p.lens.profile = Some(LensProfile::new(id, 24.0, 1.6));
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(s.contains("Canon EF 16-35mm f/2.8L II USM"), "{s}");
+        assert_eq!(serde_json::from_str::<EditParams>(&s).unwrap(), p);
+        // No profile: the key is left out entirely.
+        let none = serde_json::to_string(&EditParams::default()).unwrap();
+        assert!(!none.contains("profile"));
+        // An unknown lens loads without a profile, other settings kept.
+        let p: EditParams = serde_json::from_str(
+            r#"{"lens":{"profile":{"lens":"Imaginary 1-2mm","focal":1,"crop":1},"distortion":0.2}}"#,
+        )
+        .unwrap();
+        assert_eq!((p.lens.profile, p.lens.distortion), (None, 0.2));
+        // Out-of-range focal / crop are clamped or reset by sanitising.
+        let p: EditParams = serde_json::from_str(
+            r#"{"lens":{"profile":{"lens":"Canon EF 16-35mm f/2.8L II USM","focal":300,"crop":null}}}"#,
+        )
+        .unwrap();
+        assert!(p.validate().is_err());
+        let prof = p.sanitized().lens.profile.unwrap();
+        assert_eq!((prof.focal, prof.crop), (35.0, 1.0));
+        assert!(p.sanitized().validate().is_ok());
+    }
+
+    #[test]
     fn has_crop_edge_cases() {
         assert!(!Geometry::default().has_crop());
         let g = |crop| Geometry {
@@ -728,6 +888,10 @@ mod tests {
                     vibrance: v,
                     temperature: v,
                     tint: v,
+                },
+                lens: LensParams {
+                    profile: None,
+                    distortion: v,
                 },
                 geometry: Geometry {
                     rotate: v.abs().min(255.0) as u8,

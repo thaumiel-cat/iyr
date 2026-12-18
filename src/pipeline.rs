@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::libraw::{RawProcessor, Rgb16Image};
 use crate::metadata::RawMetadata;
-use crate::params::{DevelopParams, EditParams, Geometry, ToneParams};
+use crate::params::{DevelopParams, EditParams, Geometry, LensParams, ToneParams};
 
 pub const RAW_EXTENSIONS: &[&str] = &[
     "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "cap", "dcr", "dcs", "dng", "drf", "eip",
@@ -195,6 +195,107 @@ pub fn apply_geometry(img: &Rgb16Image, g: &Geometry) -> Rgb16Image {
     out
 }
 
+/// Strength of the radial term at the slider's ends. Must stay below 1/3 so
+/// the mapping `r·(1 + k·r²)` is monotonic out to the corners (r = 1).
+const MAX_DISTORTION_K: f64 = 0.25;
+
+/// Radial coefficient `k` for a distortion slider value (sanitised). Positive
+/// slider values straighten barrel distortion, which samples *inwards* (k < 0).
+fn distortion_k(lens: &LensParams) -> f64 {
+    -(lens.sanitized().distortion as f64) * MAX_DISTORTION_K
+}
+
+/// The radial map of `lens` as `g(r)`: an output pixel at distance `r` from
+/// the centre (in half-diagonals) samples the source at `r·g(r)`, before
+/// [`fill_scale`]. `None` when it is the identity.
+fn lens_map(lens: &LensParams) -> Option<impl Fn(f64) -> f64 + Sync + use<>> {
+    let lens = lens.sanitized();
+    let k = distortion_k(&lens);
+    let profile = lens.profile.map(|p| {
+        let l = crate::lens::db().lens(p.lens);
+        (l.radial_at(p.focal), l.hugin_scale(p.crop))
+    });
+    if k == 0.0 && profile.is_none() {
+        return None;
+    }
+    Some(move |r: f64| {
+        let manual = 1.0 + k * r * r;
+        match profile {
+            Some((rad, rho)) => rad.eval(r * rho) * manual,
+            None => manual,
+        }
+    })
+}
+
+/// Scale that makes the corrected image fill the frame: the largest `s` for
+/// which every point `p` on the output border maps (to `s·p·g(|p|)`) inside
+/// the source. Coordinates are in units of the half-diagonal, so the frame is
+/// `±hx × ±hy`. Because the radial map is monotonic, the interior then maps
+/// inside as well.
+fn fill_scale(g: &impl Fn(f64) -> f64, hx: f64, hy: f64) -> f64 {
+    const N: usize = 512;
+    let mut s = f64::INFINITY;
+    let mut fit = |px: f64, py: f64| {
+        let g = g(px.hypot(py));
+        if g <= 0.0 {
+            return;
+        }
+        if px.abs() > 0.0 {
+            s = s.min(hx / (px.abs() * g));
+        }
+        if py.abs() > 0.0 {
+            s = s.min(hy / (py.abs() * g));
+        }
+    };
+    for i in 0..=N {
+        let t = i as f64 / N as f64 * 2.0 - 1.0;
+        fit(t * hx, hy);
+        fit(hx, t * hy);
+    }
+    if s.is_finite() { s } else { 1.0 }
+}
+
+/// Corrects radial (barrel / pincushion / moustache) lens distortion, from a
+/// lensfun profile and/or the manual slider, scaled to fill the frame so the
+/// size is unchanged. Works in normalised coordinates, so a preview and the
+/// full-size image match. Returns `None` when there is nothing to do.
+pub fn apply_lens(img: &Rgb16Image, lens: &LensParams) -> Option<Rgb16Image> {
+    let (w, h) = img.dimensions();
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let g = lens_map(lens)?;
+    let (wf, hf) = (w as f64, h as f64);
+    let half_diag = wf.hypot(hf) / 2.0;
+    let s = fill_scale(&g, wf / 2.0 / half_diag, hf / 2.0 / half_diag);
+    let src = img.as_raw();
+    let (cx, cy) = (wf / 2.0, hf / 2.0);
+    let mut out = Rgb16Image::new(w, h);
+    out.par_chunks_mut(w as usize * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let py = (y as f64 + 0.5 - cy) / half_diag;
+            for (x, d) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let px = (x as f64 + 0.5 - cx) / half_diag;
+                let m = s * g(px.hypot(py)) * half_diag;
+                // Source position in pixel-index space, clamped to the edge.
+                let sx = (px * m + cx - 0.5).clamp(0.0, wf - 1.0);
+                let sy = (py * m + cy - 0.5).clamp(0.0, hf - 1.0);
+                let (x0, y0) = (sx as usize, sy as usize);
+                let (x1, y1) = ((x0 + 1).min(w as usize - 1), (y0 + 1).min(h as usize - 1));
+                let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
+                let at =
+                    |xx: usize, yy: usize, c: usize| src[(yy * w as usize + xx) * 3 + c] as f64;
+                for (c, v) in d.iter_mut().enumerate() {
+                    let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+                    let bot = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+                    *v = (top * (1.0 - fy) + bot * fy).round() as u16;
+                }
+            }
+        });
+    Some(out)
+}
+
 fn srgb_to_linear_lut() -> &'static [u16] {
     static LUT: OnceLock<Vec<u16>> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -353,9 +454,10 @@ pub fn apply_tone(img: &Rgb16Image, t: &ToneParams) -> Rgb16Image {
     out
 }
 
-/// Full edit: geometry then tone.
+/// Full edit: lens correction, geometry, then tone.
 pub fn render(linear: &Rgb16Image, edit: &EditParams, baseline_ev: f32) -> Rgb16Image {
-    let geo = apply_geometry(linear, &edit.geometry);
+    let corrected = apply_lens(linear, &edit.lens);
+    let geo = apply_geometry(corrected.as_ref().unwrap_or(linear), &edit.geometry);
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
     let tone = ToneParams {
         exposure: finite(edit.tone.exposure) + finite(baseline_ev),
@@ -1365,6 +1467,214 @@ mod tests {
         }
         // Negative input is clamped to 0, not propagated.
         assert_eq!(tone_curve(-1.0, &ToneParams::default()), 0.0);
+    }
+
+    // ------------------------------------------------------------------- lens
+
+    fn lens(d: f32) -> LensParams {
+        LensParams {
+            distortion: d,
+            ..Default::default()
+        }
+    }
+
+    /// Value = distance from the centre (in pixels), so it shows where each
+    /// output pixel sampled from.
+    fn radial_img(w: u32, h: u32) -> Rgb16Image {
+        Rgb16Image::from_fn(w, h, |x, y| {
+            let dx = x as f64 + 0.5 - w as f64 / 2.0;
+            let dy = y as f64 + 0.5 - h as f64 / 2.0;
+            let r = ((dx * dx + dy * dy).sqrt() * 100.0) as u16;
+            image::Rgb([r, r, r])
+        })
+    }
+
+    #[test]
+    fn lens_zero_and_hostile_values_do_nothing() {
+        let img = radial_img(40, 30);
+        assert!(apply_lens(&img, &lens(0.0)).is_none());
+        assert!(apply_lens(&img, &lens(f32::NAN)).is_none());
+        assert!(apply_lens(&Rgb16Image::new(1, 1), &lens(1.0)).is_none());
+        assert!(apply_lens(&Rgb16Image::new(0, 0), &lens(1.0)).is_none());
+        // Out of range is clamped, not wild.
+        assert_eq!(apply_lens(&img, &lens(50.0)), apply_lens(&img, &lens(1.0)));
+    }
+
+    #[test]
+    fn lens_keeps_size_and_fills_frame() {
+        // A uniform image stays uniform: no black or smeared-in borders.
+        let img = Rgb16Image::from_pixel(61, 37, image::Rgb([1000, 20000, 65535]));
+        for d in [-1.0, -0.3, 0.3, 1.0] {
+            let out = apply_lens(&img, &lens(d)).unwrap();
+            assert_eq!(out, img, "distortion {d}");
+        }
+    }
+
+    #[test]
+    fn lens_samples_within_source_and_is_symmetric() {
+        let img = radial_img(80, 50);
+        let max_r = img.pixels().map(|p| p[0]).max().unwrap();
+        for d in [-1.0, -0.5, 0.5, 1.0] {
+            let out = apply_lens(&img, &lens(d)).unwrap();
+            assert_eq!(out.dimensions(), (80, 50));
+            for (x, y, p) in out.enumerate_pixels() {
+                assert!(p[0] <= max_r + 1);
+                // Radial: mirror-symmetric in both axes.
+                assert_eq!(p, out.get_pixel(79 - x, y), "d {d} at {x},{y}");
+                assert_eq!(p, out.get_pixel(x, 49 - y), "d {d} at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn lens_direction() {
+        let img = radial_img(80, 50);
+        let corner = |i: &Rgb16Image| i.get_pixel(0, 0)[0];
+        let mid_long = |i: &Rgb16Image| i.get_pixel(40, 0)[0];
+        // Fixing barrel stretches the edges: corners pull in from the source
+        // corner, the middle of the edge stays at the source edge.
+        let barrel = apply_lens(&img, &lens(1.0)).unwrap();
+        assert!(corner(&barrel) < corner(&img) * 9 / 10);
+        assert!(mid_long(&barrel).abs_diff(mid_long(&img)) < 150);
+        // Fixing pincushion squeezes the edges: corners stay, mid-edges pull in.
+        let pin = apply_lens(&img, &lens(-1.0)).unwrap();
+        assert!(corner(&pin).abs_diff(corner(&img)) < 150);
+        assert!(mid_long(&pin) < mid_long(&img) * 9 / 10);
+    }
+
+    #[test]
+    fn lens_preview_matches_full_size() {
+        // Normalised coordinates: a downscaled render looks like the full one.
+        let full = radial_img(400, 300);
+        let out = apply_lens(&full, &lens(0.7)).unwrap();
+        let small = apply_lens(&radial_img(200, 150), &lens(0.7)).unwrap();
+        for (x, y) in [(0, 0), (100, 0), (50, 40), (199, 149)] {
+            let a = out.get_pixel(2 * x + 1, 2 * y + 1)[0] as f64;
+            let b = small.get_pixel(x, y)[0] as f64 * 2.0;
+            assert!((a - b).abs() / a.max(1.0) < 0.03, "{x},{y}: {a} vs {b}");
+        }
+    }
+
+    /// Brightness-weighted x of a thin vertical line in each row (rows 10%
+    /// from the top and bottom skipped); returns max - min, i.e. how far the
+    /// line bends.
+    fn line_bend(img: &Rgb16Image) -> f64 {
+        let (w, h) = img.dimensions();
+        let xs: Vec<f64> = (h / 10..h - h / 10)
+            .filter_map(|y| {
+                let (mut sum, mut wsum) = (0.0, 0.0);
+                for x in 0..w {
+                    let v = img.get_pixel(x, y)[0] as f64;
+                    sum += v * x as f64;
+                    wsum += v;
+                }
+                (wsum > 0.0).then(|| sum / wsum)
+            })
+            .collect();
+        assert!(xs.len() as u32 > h / 2, "line lost");
+        let max = xs.iter().copied().fold(f64::MIN, f64::max);
+        let min = xs.iter().copied().fold(f64::MAX, f64::min);
+        max - min
+    }
+
+    #[test]
+    fn lens_profile_straightens_lensfun_distortion() {
+        use crate::params::LensProfile;
+        // A kit zoom with strong barrel distortion (~7% at the corners) at
+        // its widest, on its own sensor.
+        let db = crate::lens::db();
+        let id = db.find_name("Canon EF-S 18-55mm f/3.5-5.6 III").unwrap();
+        let l = db.lens(id);
+        let profile = LensProfile::new(id, 18.0, l.crop);
+        let (rad, rho) = (l.radial_at(18.0), l.hugin_scale(l.crop));
+        let (w, h) = (600u32, 400u32);
+        let hd = (w as f64).hypot(h as f64) / 2.0;
+        for line_x in [40.0, 120.0, 520.0] {
+            // What the lens records: the source pixel at distorted radius r_d
+            // shows the scene point at r_u, where r_d = r_u·P(ρ·r_u).
+            let distorted = Rgb16Image::from_fn(w, h, |x, y| {
+                let (px, py) = ((x as f64 + 0.5 - 300.0) / hd, (y as f64 + 0.5 - 200.0) / hd);
+                let rd = px.hypot(py);
+                let mut ru = rd;
+                for _ in 0..30 {
+                    let f = ru * rad.eval(ru * rho) - rd;
+                    let e = 1e-6;
+                    let df = ((ru + e) * rad.eval((ru + e) * rho) - (ru * rad.eval(ru * rho))) / e;
+                    ru -= f / df;
+                }
+                let scale = if rd > 0.0 { ru / rd } else { 1.0 };
+                let xu = px * scale * hd + 300.0;
+                let v = (1.0 - ((xu - line_x).abs() / 1.5)).max(0.0);
+                image::Rgb([(v * 60000.0) as u16; 3])
+            });
+            let before = line_bend(&distorted);
+            assert!(
+                before > 2.0,
+                "x {line_x}: test line barely bends ({before})"
+            );
+            let lens = LensParams {
+                profile: Some(profile),
+                ..Default::default()
+            };
+            let fixed = apply_lens(&distorted, &lens).unwrap();
+            let after = line_bend(&fixed);
+            // Measured ~0.1-0.2px (from ~2.4px) for this lens.
+            assert!(
+                after < 0.3,
+                "x {line_x}: still bends {after:.2}px (was {before:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn lens_profile_crop_factor_matters() {
+        use crate::params::LensProfile;
+        let db = crate::lens::db();
+        let id = db.find_name("Canon EF 16-35mm f/2.8L II USM").unwrap();
+        let img = radial_img(90, 60);
+        let at = |crop| {
+            apply_lens(
+                &img,
+                &LensParams {
+                    profile: Some(LensProfile::new(id, 16.0, crop)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // On a smaller sensor only the milder centre of the field is seen.
+        let diff = |a: &Rgb16Image| {
+            a.pixels()
+                .zip(img.pixels())
+                .map(|(p, q)| p[0].abs_diff(q[0]) as u64)
+                .sum::<u64>()
+        };
+        assert!(diff(&at(1.6)) < diff(&at(1.0)));
+        // Hostile values are sanitised, never NaN.
+        let hostile = LensParams {
+            profile: Some(LensProfile {
+                lens: id,
+                focal: f32::NAN,
+                crop: -3.0,
+            }),
+            distortion: f32::INFINITY,
+        };
+        assert_eq!(apply_lens(&img, &hostile).unwrap().dimensions(), (90, 60));
+    }
+
+    #[test]
+    fn render_applies_lens_before_geometry() {
+        let img = radial_img(30, 20);
+        let edit = EditParams {
+            lens: lens(0.6),
+            geometry: geo(1, false, [0.1, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        let expect = apply_tone(
+            &apply_geometry(&apply_lens(&img, &edit.lens).unwrap(), &edit.geometry),
+            &edit.tone,
+        );
+        assert_eq!(render(&img, &edit, 0.0), expect);
     }
 
     // ----------------------------------------------------------------- render
