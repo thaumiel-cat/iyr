@@ -485,7 +485,10 @@ mod timing {
                     }
                     Msg::SizeEstimate { result, .. } => {
                         let fit = result.fit.map(|f| {
-                            format!(" -> q{} {:?} met={}", f.opts.quality, f.opts.max_size, f.met)
+                            format!(
+                                " -> q{} {:?} met={}",
+                                f.opts.quality, f.opts.max_size, f.met
+                            )
                         });
                         println!(
                             "{label}: first {:?}, final {:?}: {} for {}{}",
